@@ -1,5 +1,6 @@
 #[cfg(test)] pub mod test_support;
 #[cfg(test)] mod tests;
+mod alu;
 
 use crate::bus::Bus;
 
@@ -40,7 +41,6 @@ impl Cpu {
     }
 
     pub fn step(&mut self, bus: &mut impl Bus) {
-        self.q = false;
         let op = self.fetch_opcode(bus);
         self.execute(op, bus);
     }
@@ -50,6 +50,10 @@ impl Cpu {
     }
 
     fn execute(&mut self, op: u8, bus: &mut impl Bus) {
+        // Q предыдущей инструкции нужен SCF/CCF; для текущей инструкции q
+        // сбрасывается и выставляется только операциями, меняющими F.
+        let prev_q = self.q;
+        self.q = false;
         match op {
             0x00 => {}
 
@@ -194,8 +198,138 @@ impl Cpu {
                 self.wz = sp;
             }
 
+            // ALU A,r / ALU A,(HL)
+            0x80..=0xBF => {
+                let val = self.get_reg(bus, op & 7);
+                self.alu_op((op >> 3) & 7, val);
+            }
+            // ALU A,n
+            0xC6 | 0xCE | 0xD6 | 0xDE | 0xE6 | 0xEE | 0xF6 | 0xFE => {
+                let val = self.read_mem(bus, self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                self.alu_op((op >> 3) & 7, val);
+            }
+            // INC r / INC (HL)
+            op if op & 0xC7 == 0x04 => {
+                let idx = (op >> 3) & 7;
+                let val = self.get_reg(bus, idx);
+                let (res, flags) = alu::inc8(val);
+                self.set_reg(bus, idx, res);
+                self.f = (self.f & FLAG_C) | flags;
+                self.q = true;
+                if idx == 6 { self.internal(1); }
+            }
+            // DEC r / DEC (HL)
+            op if op & 0xC7 == 0x05 => {
+                let idx = (op >> 3) & 7;
+                let val = self.get_reg(bus, idx);
+                let (res, flags) = alu::dec8(val);
+                self.set_reg(bus, idx, res);
+                self.f = (self.f & FLAG_C) | flags;
+                self.q = true;
+                if idx == 6 { self.internal(1); }
+            }
+
+            // RLCA / RRCA / RLA / RRA
+            0x07 | 0x0F | 0x17 | 0x1F => {
+                let old_c = self.f & FLAG_C != 0;
+                let (res, carry) = match op {
+                    0x07 => {
+                        let c = self.a >> 7;
+                        ((self.a << 1) | c, c != 0)
+                    }
+                    0x0F => {
+                        let c = self.a & 1;
+                        ((self.a >> 1) | (c << 7), c != 0)
+                    }
+                    0x17 => {
+                        let c = self.a >> 7;
+                        ((self.a << 1) | u8::from(old_c), c != 0)
+                    }
+                    _ => {
+                        let c = self.a & 1;
+                        ((self.a >> 1) | (u8::from(old_c) << 7), c != 0)
+                    }
+                };
+                self.a = res;
+                self.f = (self.f & (FLAG_S | FLAG_Z | FLAG_PV))
+                    | (res & (FLAG_X | FLAG_Y))
+                    | if carry { FLAG_C } else { 0 };
+                self.q = true;
+            }
+
+            // DAA
+            0x27 => {
+                self.daa();
+            }
+            // CPL
+            0x2F => {
+                self.a = !self.a;
+                self.f = (self.f & (FLAG_S | FLAG_Z | FLAG_PV | FLAG_C))
+                    | FLAG_H | FLAG_N | (self.a & (FLAG_X | FLAG_Y));
+                self.q = true;
+            }
+            // SCF
+            0x37 => {
+                let xy = (if prev_q { self.a } else { self.f | self.a }) & (FLAG_X | FLAG_Y);
+                self.f = (self.f & (FLAG_S | FLAG_Z | FLAG_PV)) | xy | FLAG_C;
+                self.q = true;
+            }
+            // CCF
+            0x3F => {
+                let old_c = self.f & FLAG_C != 0;
+                let xy = (if prev_q { self.a } else { self.f | self.a }) & (FLAG_X | FLAG_Y);
+                self.f = (self.f & (FLAG_S | FLAG_Z | FLAG_PV))
+                    | xy
+                    | if old_c { FLAG_H } else { 0 }
+                    | if old_c { 0 } else { FLAG_C };
+                self.q = true;
+            }
+
             _ => unimplemented!("opcode {op:#04x}"),
         }
+    }
+
+    fn alu_op(&mut self, which: u8, operand: u8) {
+        let a = self.a;
+        let (res, flags) = match which {
+            0 => alu::add8(a, operand, false),
+            1 => alu::add8(a, operand, self.f & FLAG_C != 0),
+            2 => alu::sub8(a, operand, false),
+            3 => alu::sub8(a, operand, self.f & FLAG_C != 0),
+            4 => alu::and8(a, operand),
+            5 => alu::xor8(a, operand),
+            6 => alu::or8(a, operand),
+            _ => {
+                let (_, flags) = alu::sub8(a, operand, false);
+                self.f = (flags & !(FLAG_X | FLAG_Y)) | (operand & (FLAG_X | FLAG_Y));
+                self.q = true;
+                return;
+            }
+        };
+        self.a = res;
+        self.f = flags;
+        self.q = true;
+    }
+
+    fn daa(&mut self) {
+        let old_a = self.a;
+        let n = self.f & FLAG_N != 0;
+        let mut correction = 0u8;
+        if self.f & FLAG_H != 0 || (old_a & 0x0F) > 9 { correction |= 0x06; }
+        let high = self.f & FLAG_C != 0 || old_a > 0x99;
+        if high { correction |= 0x60; }
+        let res = if n { old_a.wrapping_sub(correction) } else { old_a.wrapping_add(correction) };
+        let mut f = self.f & FLAG_N;
+        if res & FLAG_S != 0 { f |= FLAG_S; }
+        if res == 0 { f |= FLAG_Z; }
+        f |= res & (FLAG_X | FLAG_Y);
+        if (old_a ^ res) & FLAG_H != 0 { f |= FLAG_H; }
+        if alu::parity(res) { f |= FLAG_PV; }
+        if high { f |= FLAG_C; }
+        self.a = res;
+        self.f = f;
+        self.q = true;
     }
 
     fn read_imm16(&mut self, bus: &mut impl Bus) -> u16 {

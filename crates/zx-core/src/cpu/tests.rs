@@ -269,3 +269,245 @@ fn ld_r_hl_r_and_r_r_hl_are_7t() {
     assert_eq!((cpu.c, cpu.tstates, cpu.f), (0x77, 14, 0xC3));
     assert_eq!(bus.log[3], Access { t: 11, kind: Kind::Read, addr: 0x4000, value: 0x77, wait: 0 });
 }
+
+#[test]
+fn add_adc_sub_sbc_flags() {
+    // (код, (a, b, carry_in), (a', F'), T)
+    type Case = (&'static [u8], (u8, u8, u8), (u8, u8), u64);
+    let cases: &[Case] = &[
+        (&[0x80], (0x3A, 0xC6, 0), (0x00, 0x51), 4),       // ADD A,B: Z|H|C
+        (&[0xCE, 0x0F], (0x00, 0x00, 1), (0x10, 0x10), 7), // ADC A,0x0F: H
+        (&[0x90], (0x10, 0x20, 0), (0xF0, 0xA3), 4),       // SUB B: S|Y|N|C
+        (&[0x98], (0x00, 0x00, 1), (0xFF, 0xBB), 4),       // SBC B: S|Y|H|X|N|C
+    ];
+    for &(code, (a, b, cin), (exp_a, exp_f), t) in cases {
+        let mut bus = TestBus::new(); bus.mem[..code.len()].copy_from_slice(code);
+        let mut cpu = Cpu::new(); cpu.a = a; cpu.b = b; cpu.f = if cin == 1 { FLAG_C } else { 0 };
+        cpu.step(&mut bus);
+        assert_eq!((cpu.a, cpu.f, cpu.tstates), (exp_a, exp_f, t), "opcode {:#04x}", code[0]);
+        assert!(cpu.q, "opcode {:#04x}", code[0]);
+    }
+}
+
+#[test]
+fn logic_ops_and_cp_flags() {
+    let mut bus = TestBus::new();
+    bus.mem[..6].copy_from_slice(&[0xA0, 0xAF, 0xB1, 0xB8, 0xFE, 0x02]); // AND B; XOR A; OR C; CP B; CP 0x02
+    let mut cpu = Cpu::new(); cpu.a = 0xF0; cpu.b = 0x3C;
+    cpu.step(&mut bus); assert_eq!((cpu.a, cpu.f), (0x30, 0x34)); // AND: Y|H|P
+    cpu.step(&mut bus); assert_eq!((cpu.a, cpu.f), (0x00, 0x44)); // XOR A: Z|P
+    cpu.a = 0x01; cpu.c = 0x02;
+    cpu.step(&mut bus); assert_eq!((cpu.a, cpu.f), (0x03, 0x04)); // OR C: P (0x03 — чётная)
+    cpu.a = 0x10; cpu.b = 0x02;
+    cpu.step(&mut bus); assert_eq!((cpu.a, cpu.f), (0x10, 0x12)); // CP B: X/Y из операнда 0x02, H|N
+    cpu.a = 0x10;
+    cpu.step(&mut bus); assert_eq!((cpu.a, cpu.f), (0x10, 0x12)); // CP 0x02: то же
+}
+
+#[test]
+fn inc_dec_daa_cpl() {
+    let mut bus = TestBus::new();
+    bus.mem[..5].copy_from_slice(&[0x04, 0x35, 0xC6, 0x15, 0x27]); // INC B; DEC (HL); ADD A,0x15; DAA
+    let mut cpu = Cpu::new(); cpu.b = 0x7F; cpu.f = FLAG_C; cpu.h = 0x40; cpu.l = 0x00;
+    bus.mem[0x4000] = 0x01;
+    cpu.step(&mut bus); // INC B: S|H|PV|C(старый)
+    assert_eq!((cpu.b, cpu.f, cpu.tstates), (0x80, 0x95, 4));
+    cpu.step(&mut bus); // DEC (HL): Z|N|C(старый), 11 T
+    assert_eq!((bus.mem[0x4000], cpu.f, cpu.tstates), (0x00, 0x43, 15));
+    cpu.a = 0x15; cpu.f = 0;
+    cpu.step(&mut bus); // ADD A,0x15 -> 0x2A, F=0x28, tstates 22
+    cpu.step(&mut bus); // DAA -> 0x30, F=0x34, tstates 26
+    assert_eq!((cpu.a, cpu.f, cpu.tstates), (0x30, 0x34, 26));
+    // CPL: A=0xAA -> 0x55; S,Z,P/V,C сохраняются; H=1,N=1; X/Y результата 0x55 = 0
+    let mut bus = TestBus::new(); bus.mem[0] = 0x2F;
+    let mut cpu = Cpu::new(); cpu.a = 0xAA; cpu.f = FLAG_C | FLAG_S | FLAG_Z | FLAG_H;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.a, cpu.f), (0x55, 0xD3));
+}
+
+#[test]
+fn scf_ccf_use_q_for_xy() {
+    // Q=0: X/Y = биты 5,3 от (F | A)
+    let mut bus = TestBus::new(); bus.mem[..2].copy_from_slice(&[0x37, 0x3F]); // SCF; CCF
+    let mut cpu = Cpu::new(); cpu.a = 0x00; cpu.f = 0x28; cpu.q = false;
+    cpu.step(&mut bus); // SCF: X/Y=0x28, C=1, H=0, N=0
+    assert_eq!((cpu.f, cpu.q, cpu.tstates), (0x29, true, 4));
+    cpu.f = 0x28; cpu.a = 0x00; cpu.q = false;
+    cpu.step(&mut bus); // CCF: старый C=0 -> C=1, H=0; X/Y=0x28
+    assert_eq!((cpu.f, cpu.q), (0x29, true));
+    // Q=1: X/Y только из A
+    cpu.a = 0x00; cpu.f = 0x28; cpu.q = true; cpu.pc = 0;
+    let mut bus = TestBus::new(); bus.mem[0] = 0x37;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.f, cpu.q), (0x01, true));
+    // после EX AF,AF' Q=0, даже если F изменился
+    let mut bus = TestBus::new(); bus.mem[..2].copy_from_slice(&[0x08, 0x37]);
+    let mut cpu = Cpu::new(); cpu.a = 0; cpu.f_alt = 0x28; cpu.q = true;
+    cpu.step(&mut bus); // EX AF,AF' -> f=0x28, q=false
+    cpu.step(&mut bus); // SCF: X/Y из (F|A)=0x28
+    assert_eq!((cpu.f, cpu.q), (0x29, true));
+}
+
+#[test]
+fn alu_hl_and_immediate_timing() {
+    // ADD A,(HL) (0x86): 7 T, чтение (HL) на t=4
+    let mut bus = TestBus::new();
+    bus.mem[0] = 0x86;
+    bus.mem[0x4000] = 0x11;
+    let mut cpu = Cpu::new(); cpu.a = 0x22; cpu.h = 0x40; cpu.l = 0x00;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.a, cpu.f, cpu.tstates), (0x33, 0x20, 7));
+    assert_eq!(bus.log[1], Access { t: 4, kind: Kind::Read, addr: 0x4000, value: 0x11, wait: 0 });
+
+    // ADC A,n (0xCE 0x00) с C=1: 7 T, чтение операнда на t=4
+    let mut bus = TestBus::new();
+    bus.mem[..2].copy_from_slice(&[0xCE, 0x00]);
+    let mut cpu = Cpu::new(); cpu.a = 0xFF; cpu.f = FLAG_C;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.a, cpu.f, cpu.pc, cpu.tstates), (0x00, 0x51, 2, 7)); // Z|H|C
+    assert_eq!(bus.log[1], Access { t: 4, kind: Kind::Read, addr: 0x0001, value: 0x00, wait: 0 });
+
+    // CP n (0xFE 0x02): 7 T
+    let mut bus = TestBus::new();
+    bus.mem[..2].copy_from_slice(&[0xFE, 0x02]);
+    let mut cpu = Cpu::new(); cpu.a = 0x10;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.a, cpu.f, cpu.tstates), (0x10, 0x12, 7));
+
+    // SUB (HL) (0x96): 7 T, результат в A
+    let mut bus = TestBus::new();
+    bus.mem[0] = 0x96; bus.mem[0x4000] = 0x01;
+    let mut cpu = Cpu::new(); cpu.a = 0x01; cpu.h = 0x40; cpu.l = 0x00;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.a, cpu.f, cpu.tstates), (0x00, 0x42, 7)); // Z|N
+    assert_eq!(bus.log[1].t, 4);
+}
+
+#[test]
+fn inc_dec_r_timing_and_flags() {
+    // INC B: 0x7F -> 0x80 (S|H|PV), C сохраняется, 4 T
+    let mut bus = TestBus::new(); bus.mem[0] = 0x04;
+    let mut cpu = Cpu::new(); cpu.b = 0x7F; cpu.f = FLAG_C;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.b, cpu.f, cpu.tstates, cpu.q), (0x80, 0x95, 4, true));
+
+    // DEC B: 0x80 -> 0x7F (Y|H|X|PV|N), C сохраняется, 4 T
+    let mut bus = TestBus::new(); bus.mem[0] = 0x05;
+    let mut cpu = Cpu::new(); cpu.b = 0x80; cpu.f = FLAG_C;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.b, cpu.f, cpu.tstates, cpu.q), (0x7F, 0x3F, 4, true));
+
+    // INC A / DEC C: 0x0F -> 0x10 (H), 0x01 -> 0x00 (Z|N), 4 T каждая
+    let mut bus = TestBus::new(); bus.mem[..2].copy_from_slice(&[0x3C, 0x0D]); // INC A ; DEC C
+    let mut cpu = Cpu::new(); cpu.a = 0x0F; cpu.c = 0x01; cpu.f = 0;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.a, cpu.f), (0x10, 0x10));
+    cpu.step(&mut bus);
+    assert_eq!((cpu.c, cpu.f, cpu.tstates), (0x00, 0x42, 8));
+}
+
+#[test]
+fn inc_dec_all_registers() {
+    let regs = [0u8, 1, 2, 3, 4, 5, 7];
+    let mut cpu = Cpu::new();
+    cpu.b = 0x10; cpu.c = 0x20; cpu.d = 0x30; cpu.e = 0x40;
+    cpu.h = 0x50; cpu.l = 0x60; cpu.a = 0x70;
+    let mut bus = TestBus::new();
+    for (i, &r) in regs.iter().enumerate() {
+        bus.mem[i] = 0x04 | (r << 3); // INC r
+    }
+    for _ in 0..regs.len() { cpu.step(&mut bus); }
+    assert_eq!((cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l, cpu.a), (0x11, 0x21, 0x31, 0x41, 0x51, 0x61, 0x71));
+
+    let mut bus = TestBus::new();
+    cpu.pc = 0;
+    for (i, &r) in regs.iter().enumerate() {
+        bus.mem[i] = 0x05 | (r << 3); // DEC r
+    }
+    for _ in 0..regs.len() { cpu.step(&mut bus); }
+    assert_eq!((cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l, cpu.a), (0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70));
+}
+
+#[test]
+fn inc_dec_hl_timing_and_accesses() {
+    // INC (HL) (0x34): 0x0F -> 0x10, H, 11 T; чтение t=4, запись t=7; старый C сохранён
+    let mut bus = TestBus::new();
+    bus.mem[0] = 0x34;
+    bus.mem[0x4000] = 0x0F;
+    let mut cpu = Cpu::new(); cpu.h = 0x40; cpu.l = 0x00; cpu.f = FLAG_C;
+    cpu.step(&mut bus);
+    assert_eq!((bus.mem[0x4000], cpu.f, cpu.tstates, cpu.q), (0x10, 0x11, 11, true));
+    assert_eq!(&bus.log[0..3], &[
+        Access { t: 0, kind: Kind::Fetch, addr: 0x0000, value: 0x34, wait: 0 },
+        Access { t: 4, kind: Kind::Read, addr: 0x4000, value: 0x0F, wait: 0 },
+        Access { t: 7, kind: Kind::Write, addr: 0x4000, value: 0x10, wait: 0 },
+    ]);
+
+    // DEC (HL) (0x35): 0x80 -> 0x7F, Y|H|X|PV|N = 0x3E, 11 T
+    let mut bus = TestBus::new();
+    bus.mem[0] = 0x35;
+    bus.mem[0x4000] = 0x80;
+    let mut cpu = Cpu::new(); cpu.h = 0x40; cpu.l = 0x00;
+    cpu.step(&mut bus);
+    assert_eq!((bus.mem[0x4000], cpu.f, cpu.tstates, cpu.q), (0x7F, 0x3E, 11, true));
+    assert_eq!(bus.log[2], Access { t: 7, kind: Kind::Write, addr: 0x4000, value: 0x7F, wait: 0 });
+}
+
+#[test]
+fn daa_table_cases() {
+    // (a, F до, a', F')
+    let cases: &[(u8, u8, u8, u8)] = &[
+        (0x12, FLAG_H, 0x18, 0x0C),                         // N=0, H=1: +06, X|PV
+        (0x9A, 0, 0x00, 0x55),                              // N=0, high>9, low>9: +66, Z|H|PV|C
+        (0x1B, FLAG_N | FLAG_H, 0x15, FLAG_N),              // N=1, H=1: -06
+        (0x90, FLAG_N | FLAG_C, 0x30, 0x27),                // N=1, C=1: -60, Y|PV|N|C
+    ];
+    for &(a, f, exp_a, exp_f) in cases {
+        let mut bus = TestBus::new(); bus.mem[0] = 0x27; // DAA
+        let mut cpu = Cpu::new(); cpu.a = a; cpu.f = f;
+        cpu.step(&mut bus);
+        assert_eq!((cpu.a, cpu.f, cpu.tstates, cpu.q), (exp_a, exp_f, 4, true),
+                   "DAA a={a:#04x} f={f:#04x}");
+    }
+}
+
+#[test]
+fn accumulator_rotates_flags_and_timing() {
+    // (opcode, a, F до, (a', F'))
+    let cases: &[(u8, u8, u8, (u8, u8))] = &[
+        // RLCA: 0x81 -> 0x03, C=1; S,Z,PV preserved, H=N=0, X/Y из результата = 0
+        (0x07, 0x81, FLAG_S | FLAG_Z | FLAG_PV | FLAG_H | FLAG_N, (0x03, FLAG_S | FLAG_Z | FLAG_PV | FLAG_C)),
+        // RLCA: 0x1C -> 0x38, C=0; X/Y из результата = Y|X
+        (0x07, 0x1C, 0, (0x38, 0x28)),
+        // RRCA: 0x01 -> 0x80, C=1; S не выставляется по результату, Z|PV preserved
+        (0x0F, 0x01, FLAG_Z | FLAG_PV | FLAG_H | FLAG_N, (0x80, FLAG_Z | FLAG_PV | FLAG_C)),
+        // RRCA: 0x60 -> 0x30, C=0; X/Y из результата = Y
+        (0x0F, 0x60, 0, (0x30, 0x20)),
+        // RLA: 0x80, old C=1 -> 0x01, C=1; S,Z,PV preserved, H=N=0
+        (0x17, 0x80, FLAG_C | FLAG_S | FLAG_Z | FLAG_PV | FLAG_H | FLAG_N,
+         (0x01, FLAG_S | FLAG_Z | FLAG_PV | FLAG_C)),
+        // RLA: 0x14, old C=0 -> 0x28, C=0; X/Y из результата = Y|X
+        (0x17, 0x14, 0, (0x28, 0x28)),
+        // RRA: 0x01, old C=1 -> 0x80, C=1; S,Z,PV preserved, H=N=0
+        (0x1F, 0x01, FLAG_C | FLAG_S | FLAG_Z | FLAG_PV | FLAG_H | FLAG_N,
+         (0x80, FLAG_S | FLAG_Z | FLAG_PV | FLAG_C)),
+        // RRA: 0x14, old C=0 -> 0x0A, C=0; X/Y из результата = X
+        (0x1F, 0x14, 0, (0x0A, 0x08)),
+    ];
+    for &(op, a, f, (exp_a, exp_f)) in cases {
+        let mut bus = TestBus::new(); bus.mem[0] = op;
+        let mut cpu = Cpu::new(); cpu.a = a; cpu.f = f;
+        cpu.step(&mut bus);
+        assert_eq!((cpu.a, cpu.f, cpu.tstates, cpu.q), (exp_a, exp_f, 4, true),
+                   "opcode {op:#04x} a={a:#04x} f={f:#04x}");
+    }
+}
+
+#[test]
+fn ccf_with_old_carry_sets_h_and_clears_c() {
+    let mut bus = TestBus::new(); bus.mem[0] = 0x3F; // CCF
+    let mut cpu = Cpu::new();
+    cpu.a = 0; cpu.f = FLAG_C | FLAG_S | FLAG_Z | FLAG_PV; cpu.q = false;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.f, cpu.q, cpu.tstates), (0xD4, true, 4));
+}
