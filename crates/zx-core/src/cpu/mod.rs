@@ -53,8 +53,76 @@ impl Cpu {
     }
 
     pub fn step<B: Bus + ?Sized>(&mut self, bus: &mut B) {
+        // Граница инструкции: сначала NMI (приоритетнее INT и не тратит EI-задержку),
+        // затем маскируемое прерывание (EI подавляет опрос на одну границу).
+        if self.nmi_pending {
+            self.nmi_pending = false;
+            self.service_nmi(bus);
+            return;
+        }
+        if self.ei_delay {
+            self.ei_delay = false;
+        } else if self.iff1 && bus.int_active(self.tstates) {
+            self.service_int(bus);
+            return;
+        }
+        if self.halted {
+            // Idle M1: PC не меняется, но R инкрементируется как при выборке.
+            let (_v, wait) = bus.read_opcode(self.tstates, self.pc);
+            self.inc_r();
+            self.tstates += 4 + u64::from(wait);
+            self.q = false;
+            return;
+        }
         let op = self.fetch_opcode(bus);
         self.execute(op, bus);
+    }
+
+    fn service_int<B: Bus + ?Sized>(&mut self, bus: &mut B) {
+        self.q = false;
+        self.halted = false;
+        let (byte, wait) = bus.int_ack(self.tstates);
+        self.tstates += 7 + u64::from(wait);
+        self.inc_r();
+        self.iff1 = false;
+        self.iff2 = false;
+        match self.im {
+            // IM 2: вектор (I<<8)|byte; lo/hi читаются до записи PC в стек.
+            2 => {
+                let vector = (u16::from(self.i) << 8) | u16::from(byte);
+                let lo = self.read_mem(bus, vector);
+                let hi = self.read_mem(bus, vector.wrapping_add(1));
+                let pc = self.pc;
+                self.push16_raw(bus, pc);
+                self.pc = u16::from_le_bytes([lo, hi]);
+            }
+            // IM 1: RST 38.
+            1 => {
+                let pc = self.pc;
+                self.push16_raw(bus, pc);
+                self.pc = 0x0038;
+            }
+            // IM 0 (и im >= 3): байт 0xFF — RST 38, иначе только ack.
+            _ => {
+                if byte == 0xFF {
+                    let pc = self.pc;
+                    self.push16_raw(bus, pc);
+                    self.pc = 0x0038;
+                }
+            }
+        }
+    }
+
+    fn service_nmi<B: Bus + ?Sized>(&mut self, bus: &mut B) {
+        self.q = false;
+        self.halted = false;
+        self.iff2 = self.iff1;
+        self.iff1 = false;
+        self.internal(5);
+        self.inc_r();
+        let pc = self.pc;
+        self.push16_raw(bus, pc);
+        self.pc = 0x0066;
     }
 
     pub fn request_nmi(&mut self) {
@@ -124,6 +192,20 @@ impl Cpu {
     ) {
         match op {
             0x00 => {}
+            // HALT: PC уже указывает на следующую инструкцию; idle-циклы в step.
+            0x76 => {
+                self.halted = true;
+            }
+            // DI / EI: EI взводит задержку, подавляющую INT на одну границу.
+            0xF3 => {
+                self.iff1 = false;
+                self.iff2 = false;
+            }
+            0xFB => {
+                self.iff1 = true;
+                self.iff2 = true;
+                self.ei_delay = true;
+            }
             // OUT (n),A / IN A,(n)
             0xD3 => {
                 let n = self.read_mem(bus, self.pc);
@@ -591,6 +673,12 @@ impl Cpu {
 
     fn push16<B: Bus + ?Sized>(&mut self, bus: &mut B, val: u16) {
         self.internal(1);
+        self.push16_raw(bus, val);
+    }
+
+    /// Две записи 16-битного значения в стек без internal-тактов (прерывания/NMI):
+    /// старший байт по sp-1, младший по sp-2, затем sp -= 2.
+    fn push16_raw<B: Bus + ?Sized>(&mut self, bus: &mut B, val: u16) {
         let sp = self.sp;
         self.write_mem(bus, sp.wrapping_sub(1), (val >> 8) as u8);
         self.write_mem(bus, sp.wrapping_sub(2), val as u8);
@@ -697,10 +785,15 @@ impl Cpu {
 
     fn fetch_opcode<B: Bus + ?Sized>(&mut self, bus: &mut B) -> u8 {
         let (op, wait) = bus.read_opcode(self.tstates, self.pc);
-        self.r = (self.r & 0x80) | (self.r.wrapping_add(1) & 0x7F);
+        self.inc_r();
         self.pc = self.pc.wrapping_add(1);
         self.tstates += 4 + u64::from(wait);
         op
+    }
+
+    /// Инкремент R по правилу M1-цикла: бит 7 сохраняется, младшие 7 бит считают.
+    fn inc_r(&mut self) {
+        self.r = (self.r & 0x80) | (self.r.wrapping_add(1) & 0x7F);
     }
 
     fn read_mem<B: Bus + ?Sized>(&mut self, bus: &mut B, addr: u16) -> u8 {

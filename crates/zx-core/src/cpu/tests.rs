@@ -2698,3 +2698,252 @@ fn prefixed_scf_ccf_keep_q_semantics() {
     cpu.step(&mut bus);
     assert_eq!((cpu.f, cpu.tstates, cpu.q, cpu.r), (0x01, 12, true, 3));
 }
+
+#[test]
+fn im1_interrupt_sequence_timing_and_stack() {
+    let mut bus = TestBus::new();
+    bus.int_windows.push((0, 100));
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.im = 1;
+    cpu.iff1 = true; cpu.iff2 = true;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates, cpu.iff1, cpu.iff2, cpu.r), (0x0038, 0xFEFE, 13, false, false, 1));
+    assert_eq!((bus.mem[0xFEFF], bus.mem[0xFEFE]), (0x12, 0x34));
+    assert_eq!(bus.int_polls, vec![0]);
+    assert_eq!(bus.log, vec![
+        Access { t: 0, kind: Kind::IntAck, addr: 0, value: 0xFF, wait: 0 },
+        Access { t: 7, kind: Kind::Write, addr: 0xFEFF, value: 0x12, wait: 0 },
+        Access { t: 10, kind: Kind::Write, addr: 0xFEFE, value: 0x34, wait: 0 },
+    ]);
+    // следующий step исполняет NOP по 0x0038 (INT уже выключен, /INT всё ещё активен)
+    bus.mem[0x0038] = 0x00;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.tstates, cpu.r, bus.int_polls.len()), (0x0039, 17, 2, 1));
+}
+
+#[test]
+fn im2_vector_and_im0() {
+    let mut bus = TestBus::new(); bus.mem[0x10FF] = 0x00; bus.mem[0x1100] = 0x80; bus.int_windows.push((0, 1));
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.im = 2; cpu.i = 0x10; cpu.iff1 = true;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates, cpu.iff1, cpu.iff2, cpu.r), (0x8000, 0xFEFE, 19, false, false, 1));
+    assert_eq!((bus.log[0].kind, bus.log[0].t, bus.log[1].kind, bus.log[1].addr, bus.log[1].t,
+                bus.log[2].kind, bus.log[2].addr, bus.log[2].t, bus.log[3].t, bus.log[4].t),
+               (Kind::IntAck, 0, Kind::Read, 0x10FF, 7, Kind::Read, 0x1100, 10, 13, 16));
+    // IM 0: байт шины 0xFF -> RST 38 (13 T)
+    let mut bus = TestBus::new(); bus.int_windows.push((0, 1));
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.im = 0; cpu.iff1 = true;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates), (0x0038, 0xFEFE, 13));
+    // IM 0 с байтом 0x00: только ack (7 T), PC и SP не меняются
+    let mut bus = TestBus::new(); bus.int_windows.push((0, 1)); bus.int_ack_byte = 0x00;
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.im = 0; cpu.iff1 = true;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates, cpu.iff1, cpu.iff2), (0x1234, 0xFF00, 7, false, false));
+}
+
+#[test]
+fn ei_delay_and_di() {
+    // EI; NOP; NOP при активном /INT: INT принимается только после NOP
+    let mut bus = TestBus::new(); bus.mem[..3].copy_from_slice(&[0xFB, 0x00, 0x00]); bus.int_windows.push((0, 1000));
+    let mut cpu = Cpu::new(); cpu.im = 1; cpu.sp = 0x8000;
+    cpu.step(&mut bus); // EI
+    assert_eq!((cpu.pc, cpu.tstates, cpu.iff1, cpu.iff2, cpu.ei_delay), (1, 4, true, true, true));
+    cpu.step(&mut bus); // NOP, INT подавлен задержкой EI
+    assert_eq!((cpu.pc, cpu.tstates, cpu.ei_delay, bus.int_polls.len()), (2, 8, false, 0));
+    cpu.step(&mut bus); // INT: ack на t=8 (7), push на t=15 и t=18 -> всего 21 T
+    assert_eq!((cpu.pc, cpu.tstates, cpu.iff1), (0x0038, 21, false));
+    assert_eq!((bus.mem[0x7FFF], bus.mem[0x7FFE], bus.int_polls), (0x00, 0x02, vec![8]));
+    // DI при IFF1=1: опрос на t=0 (INT ещё не активен), DI исполняется и запрещает INT навсегда
+    let mut bus = TestBus::new(); bus.mem[..2].copy_from_slice(&[0xF3, 0x00]); bus.int_windows.push((5, 1000));
+    let mut cpu = Cpu::new(); cpu.iff1 = true; cpu.iff2 = true; cpu.im = 1;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.tstates, cpu.iff1, cpu.iff2, bus.int_polls.clone()), (1, 4, false, false, vec![0]));
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.tstates, bus.int_polls.clone()), (2, 8, vec![0]));
+}
+
+#[test]
+fn halt_idle_cycles_and_interrupt() {
+    // HALT (0x76) при IFF1=0: PC уже указывает на следующую инструкцию; idle M1 по 4 T с тем же PC и R++
+    let mut bus = TestBus::new(); bus.mem[..2].copy_from_slice(&[0x76, 0x3E]);
+    let mut cpu = Cpu::new();
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, cpu.r), (1, true, 4, 1));
+    cpu.step(&mut bus);
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, cpu.r), (1, true, 12, 3));
+    assert_eq!((bus.log[1].t, bus.log[1].addr, bus.log[1].kind), (4, 1, Kind::Fetch));
+    assert_eq!(bus.log.len(), 3);
+    // HALT с INT в окне [8, 16): INT принимается на границе t=8, возврат на адрес после HALT
+    let mut bus = TestBus::new(); bus.mem[0] = 0x76; bus.int_windows.push((8, 16));
+    let mut cpu = Cpu::new(); cpu.iff1 = true; cpu.iff2 = true; cpu.im = 1; cpu.sp = 0x9000;
+    cpu.step(&mut bus); // poll t=0 (нет), HALT
+    assert_eq!((cpu.halted, cpu.tstates, bus.int_polls.clone()), (true, 4, vec![0]));
+    cpu.step(&mut bus); // poll t=4 (нет), idle M1 -> tstates=8
+    assert_eq!((cpu.halted, cpu.tstates, cpu.r), (true, 8, 2));
+    cpu.step(&mut bus); // poll t=8 (да) -> IM1, возврат 0x0001
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, bus.int_polls.clone()), (0x0038, false, 21, vec![0, 4, 8]));
+    assert_eq!((bus.mem[0x8FFF], bus.mem[0x8FFE]), (0x00, 0x01));
+}
+
+#[test]
+fn ei_halt_accepts_interrupt_without_extra_idle() {
+    let mut bus = TestBus::new(); bus.mem[..2].copy_from_slice(&[0x76, 0x00]); bus.int_windows.push((0, 1000));
+    let mut cpu = Cpu::new(); cpu.sp = 0x9000; cpu.im = 1;
+    cpu.ei_delay = true; cpu.iff1 = true; cpu.iff2 = true; // как после EI
+    cpu.step(&mut bus); // задержка EI подавляет INT; HALT исполняется, PC=1
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, bus.int_polls.len()), (1, true, 4, 0));
+    cpu.step(&mut bus); // INT сразу после HALT, без idle-цикла: 4 + 13 = 17 T, возврат 0x0001
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates), (0x0038, false, 17));
+    assert_eq!((bus.mem[0x8FFF], bus.mem[0x8FFE], bus.int_polls.clone()), (0x00, 0x01, vec![4]));
+}
+
+#[test]
+fn nmi_and_retn_restore_iff() {
+    let mut bus = TestBus::new(); bus.mem[0x0066] = 0xED; bus.mem[0x0067] = 0x45; // RETN
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.iff1 = true; cpu.iff2 = false; cpu.r = 5;
+    cpu.request_nmi();
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates, cpu.iff1, cpu.iff2, cpu.r), (0x0066, 0xFEFE, 11, false, true, 6));
+    assert_eq!((bus.mem[0xFEFF], bus.mem[0xFEFE]), (0x12, 0x34));
+    assert_eq!((bus.log[0].t, bus.log[1].t, bus.log[0].kind, bus.log[1].kind), (5, 8, Kind::Write, Kind::Write));
+    cpu.step(&mut bus); // RETN: возврат 0x1234, IFF1=IFF2=true, 14 T
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates, cpu.iff1, cpu.iff2), (0x1234, 0xFF00, 25, true, true));
+    // NMI из HALT выходит из HALT
+    let mut bus = TestBus::new(); bus.mem[0] = 0x76;
+    let mut cpu = Cpu::new(); cpu.sp = 0x9000;
+    cpu.step(&mut bus); // HALT -> halted, pc=1, tstates=4
+    cpu.request_nmi();
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, cpu.iff2), (0x0066, false, 15, false));
+}
+
+#[test]
+fn int_ignored_when_iff1_false() {
+    // IFF1=false: INT не опрашивается и не принимается, инструкция исполняется
+    let mut bus = TestBus::new(); bus.mem[0] = 0x3C; bus.int_windows.push((0, 100)); // INC A
+    let mut cpu = Cpu::new();
+    cpu.step(&mut bus);
+    assert_eq!((cpu.a, cpu.pc, cpu.tstates, cpu.iff1, cpu.iff2), (1, 1, 4, false, false));
+    assert!(bus.int_polls.is_empty());
+    assert_eq!(bus.log.len(), 1);
+    // IFF2=true сам по себе не открывает маскируемые прерывания
+    let mut bus = TestBus::new(); bus.mem[0] = 0x00; bus.int_windows.push((0, 100));
+    let mut cpu = Cpu::new(); cpu.iff2 = true; cpu.im = 1;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.tstates), (1, 4));
+    assert!(bus.int_polls.is_empty());
+}
+
+#[test]
+fn ei_then_di_never_accepts_interrupt() {
+    let mut bus = TestBus::new(); bus.mem[..3].copy_from_slice(&[0xFB, 0xF3, 0x00]); bus.int_windows.push((0, 1000));
+    let mut cpu = Cpu::new(); cpu.im = 1;
+    cpu.step(&mut bus); // EI
+    assert_eq!((cpu.pc, cpu.tstates, cpu.iff1, cpu.iff2, cpu.ei_delay), (1, 4, true, true, true));
+    cpu.step(&mut bus); // DI: задержка EI подавляет опрос, DI сбрасывает IFF1/IFF2
+    assert_eq!((cpu.pc, cpu.tstates, cpu.iff1, cpu.iff2, cpu.ei_delay, bus.int_polls.len()), (2, 8, false, false, false, 0));
+    cpu.step(&mut bus); // NOP: IFF1=false, опросов больше нет
+    assert_eq!((cpu.pc, cpu.tstates, bus.int_polls.len()), (3, 12, 0));
+    assert!(bus.log.iter().all(|a| a.kind != Kind::IntAck));
+}
+
+#[test]
+fn halt_idle_waits_on_bus() {
+    let mut bus = TestBus::new(); bus.mem[..2].copy_from_slice(&[0x76, 0x3E]); bus.wait = 2;
+    let mut cpu = Cpu::new();
+    cpu.step(&mut bus); // HALT: fetch 4+2
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, cpu.r), (1, true, 6, 1));
+    bus.log.clear();
+    cpu.q = true;
+    cpu.step(&mut bus); // idle M1: 4+2, PC не меняется, R++, q=false
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, cpu.r, cpu.q), (1, true, 12, 2, false));
+    assert_eq!(bus.log, vec![Access { t: 6, kind: Kind::Fetch, addr: 1, value: 0x3E, wait: 2 }]);
+    cpu.step(&mut bus);
+    assert_eq!((cpu.tstates, cpu.r, bus.log.len()), (18, 3, 2));
+    assert_eq!((bus.log[1].t, bus.log[1].addr, bus.log[1].wait), (12, 1, 2));
+}
+
+#[test]
+fn int_wait_on_ack_and_stack_writes() {
+    let mut bus = TestBus::new(); bus.wait = 2; bus.int_windows.push((0, 100));
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.im = 1; cpu.iff1 = true; cpu.iff2 = true;
+    cpu.step(&mut bus);
+    // ack: 7+2=9 T; запись hi на t=9 (3+2=5 T); запись lo на t=14 (3+2=5 T) -> итого 19 T
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates, cpu.iff1, cpu.iff2, cpu.r), (0x0038, 0xFEFE, 19, false, false, 1));
+    assert_eq!((bus.mem[0xFEFF], bus.mem[0xFEFE]), (0x12, 0x34));
+    assert_eq!((bus.log[0].t, bus.log[0].kind, bus.log[0].wait), (0, Kind::IntAck, 2));
+    assert_eq!((bus.log[1].t, bus.log[1].addr, bus.log[1].wait), (9, 0xFEFF, 2));
+    assert_eq!((bus.log[2].t, bus.log[2].addr, bus.log[2].wait), (14, 0xFEFE, 2));
+}
+
+#[test]
+fn int_and_nmi_clear_q() {
+    let mut bus = TestBus::new(); bus.int_windows.push((0, 100));
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.im = 1; cpu.iff1 = true; cpu.q = true;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.q), (0x0038, false));
+    // SCF сразу после INT видит q=false: X/Y из F|A (F=0x28, A=0 -> 0x28), C=1
+    bus.mem[0x0038] = 0x37;
+    cpu.f = 0x28; cpu.a = 0;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.f, cpu.q), (0x29, true));
+    let mut bus = TestBus::new();
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.q = true; cpu.request_nmi();
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.q), (0x0066, false));
+}
+
+#[test]
+fn int_accepted_in_halt_after_iff1_set() {
+    // HALT при IFF1=0: idle-циклы идут, опросов нет; когда IFF1 становится 1, INT принимается
+    let mut bus = TestBus::new(); bus.mem[0] = 0x76; bus.int_windows.push((0, 1000));
+    let mut cpu = Cpu::new(); cpu.sp = 0x9000; cpu.im = 1;
+    cpu.step(&mut bus); // HALT без опроса
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, bus.int_polls.len()), (1, true, 4, 0));
+    cpu.step(&mut bus); // idle M1, опроса нет
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, cpu.r, bus.int_polls.len()), (1, true, 8, 2, 0));
+    cpu.iff1 = true; cpu.iff2 = true;
+    cpu.step(&mut bus); // граница t=8: INT принят, возврат на 0x0001
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, cpu.iff1, cpu.iff2, bus.int_polls.clone()),
+               (0x0038, false, 21, false, false, vec![8]));
+    assert_eq!((bus.mem[0x8FFF], bus.mem[0x8FFE]), (0x00, 0x01));
+    // EI; HALT при активном /INT: задержка EI подавляет опрос на границе HALT,
+    // затем INT принимается без лишнего idle-цикла, возврат 0x0002
+    let mut bus = TestBus::new(); bus.mem[..3].copy_from_slice(&[0xFB, 0x76, 0x00]); bus.int_windows.push((0, 1000));
+    let mut cpu = Cpu::new(); cpu.sp = 0x9000; cpu.im = 1;
+    cpu.step(&mut bus); // EI
+    assert_eq!((cpu.pc, cpu.tstates, cpu.ei_delay, bus.int_polls.len()), (1, 4, true, 0));
+    cpu.step(&mut bus); // HALT: опрос подавлен, HALT исполняется
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, cpu.ei_delay, bus.int_polls.len()), (2, true, 8, false, 0));
+    cpu.step(&mut bus); // INT на границе t=8, без idle-цикла
+    assert_eq!((cpu.pc, cpu.halted, cpu.tstates, bus.int_polls.clone()), (0x0038, false, 21, vec![8]));
+    assert_eq!((bus.mem[0x8FFF], bus.mem[0x8FFE]), (0x00, 0x02));
+}
+
+#[test]
+fn im3_behaves_like_im0() {
+    let mut bus = TestBus::new(); bus.int_windows.push((0, 1));
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.im = 3; cpu.iff1 = true;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates), (0x0038, 0xFEFE, 13));
+    assert_eq!((bus.mem[0xFEFF], bus.mem[0xFEFE]), (0x12, 0x34));
+    let mut bus = TestBus::new(); bus.int_windows.push((0, 1)); bus.int_ack_byte = 0x00;
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.im = 3; cpu.iff1 = true;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates, cpu.iff1, cpu.iff2), (0x1234, 0xFF00, 7, false, false));
+}
+
+#[test]
+fn nmi_priority_over_int_and_keeps_ei_delay() {
+    let mut bus = TestBus::new(); bus.int_windows.push((0, 100));
+    let mut cpu = Cpu::new(); cpu.pc = 0x1234; cpu.sp = 0xFF00; cpu.im = 1;
+    cpu.iff1 = true; cpu.iff2 = true; cpu.ei_delay = true;
+    cpu.request_nmi();
+    cpu.step(&mut bus);
+    assert_eq!((cpu.pc, cpu.sp, cpu.tstates, cpu.iff1, cpu.iff2, cpu.ei_delay, cpu.nmi_pending, bus.int_polls.len()),
+               (0x0066, 0xFEFE, 11, false, true, true, false, 0));
+    assert_eq!((bus.mem[0xFEFF], bus.mem[0xFEFE]), (0x12, 0x34));
+    assert_eq!((bus.log[0].t, bus.log[1].t), (5, 8));
+    assert!(bus.log.iter().all(|a| a.kind == Kind::Write));
+}
