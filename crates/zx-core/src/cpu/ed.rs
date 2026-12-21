@@ -118,6 +118,109 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             cpu.wz = cpu.pc;
         }
 
+        // LDI/LDD/LDIR/LDDR (A0/A8/B0/B8): 16 T (read t=8, write t=11, 2 internal).
+        0xA0 | 0xA8 | 0xB0 | 0xB8 => {
+            let dec = op & 0x08 != 0;
+            let repeat = op & 0x10 != 0;
+            let hl = u16::from_be_bytes([cpu.h, cpu.l]);
+            let de = u16::from_be_bytes([cpu.d, cpu.e]);
+            let byte = cpu.read_mem(bus, hl);
+            cpu.write_mem(bus, de, byte);
+            cpu.internal(2);
+            let delta = if dec { u16::MAX } else { 1 };
+            let [h, l] = hl.wrapping_add(delta).to_be_bytes();
+            let [d, e] = de.wrapping_add(delta).to_be_bytes();
+            cpu.h = h; cpu.l = l; cpu.d = d; cpu.e = e;
+            let bc_after = u16::from_be_bytes([cpu.b, cpu.c]).wrapping_sub(1);
+            let [b, c] = bc_after.to_be_bytes();
+            cpu.b = b; cpu.c = c;
+            let sum = cpu.a.wrapping_add(byte);
+            let mut f = (cpu.f & (FLAG_S | FLAG_Z | FLAG_C)) | (sum & FLAG_X);
+            if sum & 0x02 != 0 { f |= FLAG_Y; }
+            if bc_after != 0 { f |= FLAG_PV; }
+            cpu.f = f;
+            cpu.q = true;
+            if block_repeat(cpu, repeat && bc_after != 0) {
+                cpu.wz = cpu.pc.wrapping_add(1);
+            }
+        }
+
+        // CPI/CPD/CPIR/CPDR (A1/A9/B1/B9): 16 T (read t=8, 5 internal), C сохраняется.
+        0xA1 | 0xA9 | 0xB1 | 0xB9 => {
+            let dec = op & 0x08 != 0;
+            let repeat = op & 0x10 != 0;
+            let hl = u16::from_be_bytes([cpu.h, cpu.l]);
+            let byte = cpu.read_mem(bus, hl);
+            cpu.internal(5);
+            let bc_after = u16::from_be_bytes([cpu.b, cpu.c]).wrapping_sub(1);
+            let [b, c] = bc_after.to_be_bytes();
+            cpu.b = b; cpu.c = c;
+            let delta = if dec { u16::MAX } else { 1 };
+            let [h, l] = hl.wrapping_add(delta).to_be_bytes();
+            cpu.h = h; cpu.l = l;
+            let (_, sub_f) = alu::sub8(cpu.a, byte, false);
+            let mut f = (sub_f & (FLAG_S | FLAG_Z | FLAG_H | FLAG_N)) | (cpu.f & FLAG_C);
+            if bc_after != 0 { f |= FLAG_PV; }
+            let mut xy = cpu.a.wrapping_sub(byte);
+            if sub_f & FLAG_H != 0 { xy = xy.wrapping_sub(1); }
+            f |= xy & FLAG_X;
+            if xy & 0x02 != 0 { f |= FLAG_Y; }
+            cpu.f = f;
+            cpu.q = true;
+            if block_repeat(cpu, repeat && bc_after != 0 && cpu.a != byte) {
+                cpu.wz = cpu.pc.wrapping_add(1);
+            } else {
+                cpu.wz = cpu.wz.wrapping_add(delta);
+            }
+        }
+
+        // INI/IND/INIR/INDR (A2/AA/B2/BA): 16 T (In t=8, write t=12, 1 internal).
+        0xA2 | 0xAA | 0xB2 | 0xBA => {
+            let dec = op & 0x08 != 0;
+            let repeat = op & 0x10 != 0;
+            let bc_old = u16::from_be_bytes([cpu.b, cpu.c]);
+            let hl = u16::from_be_bytes([cpu.h, cpu.l]);
+            let val = cpu.io_read(bus, bc_old);
+            cpu.write_mem(bus, hl, val);
+            cpu.internal(1);
+            let new_b = cpu.b.wrapping_sub(1);
+            cpu.b = new_b;
+            let delta = if dec { u16::MAX } else { 1 };
+            let [h, l] = hl.wrapping_add(delta).to_be_bytes();
+            cpu.h = h; cpu.l = l;
+            cpu.f = io_block_flags(cpu.c, val, new_b, !dec);
+            cpu.q = true;
+            if block_repeat(cpu, repeat && new_b != 0) {
+                cpu.wz = cpu.pc.wrapping_add(1);
+            } else {
+                cpu.wz = bc_old.wrapping_add(delta);
+            }
+        }
+
+        // OUTI/OUTD/OTIR/OTDR (A3/AB/B3/BB): 16 T (read t=8, Out t=11, 1 internal).
+        0xA3 | 0xAB | 0xB3 | 0xBB => {
+            let dec = op & 0x08 != 0;
+            let repeat = op & 0x10 != 0;
+            let hl = u16::from_be_bytes([cpu.h, cpu.l]);
+            let port = u16::from_be_bytes([cpu.b, cpu.c]);
+            let val = cpu.read_mem(bus, hl);
+            cpu.io_write(bus, port, val);
+            cpu.internal(1);
+            let new_b = cpu.b.wrapping_sub(1);
+            cpu.b = new_b;
+            let delta = if dec { u16::MAX } else { 1 };
+            let [h, l] = hl.wrapping_add(delta).to_be_bytes();
+            cpu.h = h; cpu.l = l;
+            cpu.f = io_block_flags(cpu.c, val, new_b, !dec);
+            cpu.q = true;
+            let bc_after = u16::from_be_bytes([new_b, cpu.c]);
+            if block_repeat(cpu, repeat && new_b != 0) {
+                cpu.wz = cpu.pc.wrapping_add(1);
+            } else {
+                cpu.wz = bc_after.wrapping_add(delta);
+            }
+        }
+
         // Любой другой ED-опкод — NOP на 8 T (оба байта уже выбраны как M1).
         _ => {}
     }
@@ -165,6 +268,30 @@ fn adc_sbc16(a: u16, b: u16, carry: bool, sub: bool) -> (u16, u8) {
         if (!(a ^ b) & (a ^ res) & 0x8000) != 0 { f |= FLAG_PV; }
     }
     (res, f)
+}
+
+/// Флаги блочного I/O (INI/IND/OUTI/OUTD): S,Z,Y,X из нового B; N — бит 7 значения;
+/// H=C — перенос от ((C+1) для inc или (C-1) для dec, 8 бит) + значение;
+/// P/V — формула Гимено (z80undoc3 §2.2.6) в свёрнутом виде: чётность ((sum & 7) ^ B').
+fn io_block_flags(c: u8, val: u8, new_b: u8, inc: bool) -> u8 {
+    let adj_c = if inc { c.wrapping_add(1) } else { c.wrapping_sub(1) };
+    let sum = u16::from(adj_c) + u16::from(val);
+    let mut f = new_b & (FLAG_S | FLAG_X | FLAG_Y);
+    if new_b == 0 { f |= FLAG_Z; }
+    if val & 0x80 != 0 { f |= FLAG_N; }
+    if sum > 0xFF { f |= FLAG_H | FLAG_C; }
+    if alu::parity(((sum & 0x07) as u8) ^ new_b) { f |= FLAG_PV; }
+    f
+}
+
+/// Завершает итерацию повторяемой блочной инструкции: если `again`, откатывает PC
+/// на ED-префикс и добавляет 5 T внутреннего цикла (итого 21 T за итерацию).
+fn block_repeat(cpu: &mut Cpu, again: bool) -> bool {
+    if again {
+        cpu.pc = cpu.pc.wrapping_sub(2);
+        cpu.internal(5);
+    }
+    again
 }
 
 /// Флаги IN r,(C)/IN (C): S,Z,Y,X,P от значения, H=0, N=0, C сохраняется.
