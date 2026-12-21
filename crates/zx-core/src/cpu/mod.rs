@@ -1,3 +1,24 @@
+//! Z80 CPU: потактовое исполнение с M-цикловой моделью шины.
+//!
+//! Контракт с [`Bus`]:
+//! - `t` в любом методе шины — абсолютный номер первого T-такта M-цикла,
+//!   равный `cpu.tstates` на момент вызова.
+//! - `tstates` — число уже прошедших T-тактов; после вызова шины CPU
+//!   прибавляет к нему номинал M-цикла (выборка опкода 4, память 3, I/O 4,
+//!   подтверждение прерывания 7) и возвращённые шиной ожидания (`wait`).
+//! - Возвращённые шиной ожидания удлиняют M-цикл; значение чтения
+//!   формируется шиной после ожиданий и возвращается вместе с ними.
+//! - `R` инкрементируется на каждом M1-цикле (выборка через `read_opcode`,
+//!   подтверждение прерывания, M1 NMI): младшие 7 бит считают, бит 7
+//!   сохраняется.
+//! - Вся арифметика адресов и счётчиков — wrapping (`wrapping_add` /
+//!   `wrapping_sub`).
+//! - `q` (история изменения флагов для SCF/CCF) сбрасывается на границе
+//!   инструкции, а предыдущее значение захватывается в начале исполнения
+//!   инструкции (`execute`) и передаётся в SCF/CCF.
+//! - Публичные поля, сигнатуры и контракт [`Bus`] стабильны для плана 2
+//!   (машина/ULA): интерфейсы не переименовывать и не менять.
+
 mod alu;
 mod cb;
 mod ed;
@@ -134,13 +155,14 @@ impl Cpu {
         self.iff1 = false;
         self.iff2 = false;
         match self.im {
-            // IM 2: вектор (I<<8)|byte; lo/hi читаются до записи PC в стек.
+            // IM 2: вектор (I<<8)|byte; сначала PC в стек (t=7/10), затем
+            // lo/hi вектора (t=13/16), затем PC = вектор.
             2 => {
+                let pc = self.pc;
+                self.push16_raw(bus, pc);
                 let vector = (u16::from(self.i) << 8) | u16::from(byte);
                 let lo = self.read_mem(bus, vector);
                 let hi = self.read_mem(bus, vector.wrapping_add(1));
-                let pc = self.pc;
-                self.push16_raw(bus, pc);
                 self.pc = u16::from_le_bytes([lo, hi]);
             }
             // IM 1: RST 38.
@@ -165,8 +187,12 @@ impl Cpu {
         self.halted = false;
         self.iff2 = self.iff1;
         self.iff1 = false;
-        self.internal(5);
+        // M1 NMI: выборка по PC без инкремента PC (R+1, 4 T + wait), затем
+        // 1 internal T и две записи PC в стек (итого 11 T без ожиданий).
+        let (_op, wait) = bus.read_opcode(self.tstates, self.pc);
+        self.tstates += 4 + u64::from(wait);
         self.inc_r();
+        self.internal(1);
         let pc = self.pc;
         self.push16_raw(bus, pc);
         self.pc = 0x0066;
@@ -278,11 +304,11 @@ impl Cpu {
                 let dst = (op >> 3) & 7;
                 let src = op & 7;
                 let ctx = self.operand_ctx(bus, index, dst == 6 || src == 6);
-                let val = self.get_reg_ctx(bus, src, ctx);
-                self.set_reg_ctx(bus, dst, val, ctx);
                 if ctx.mem.is_some() {
                     self.internal(5);
                 }
+                let val = self.get_reg_ctx(bus, src, ctx);
+                self.set_reg_ctx(bus, dst, val, ctx);
             }
 
             // LD r,n
@@ -296,10 +322,10 @@ impl Cpu {
                 let ctx = self.operand_ctx(bus, index, true);
                 let val = self.read_mem(bus, self.pc);
                 self.pc = self.pc.wrapping_add(1);
-                self.set_reg_ctx(bus, 6, val, ctx);
                 if ctx.mem.is_some() {
                     self.internal(2);
                 }
+                self.set_reg_ctx(bus, 6, val, ctx);
             }
 
             // LD A,(BC) / LD A,(DE)
@@ -443,6 +469,7 @@ impl Cpu {
                 std::mem::swap(&mut self.l, &mut self.l_alt);
             }
             // EX (SP),HL (под DD/FD — EX (SP),IX/IY)
+            // WZ = значение, прочитанное со стека (новый HL/IX/IY).
             0xE3 => {
                 let sp = self.sp;
                 let lo = self.read_mem(bus, sp);
@@ -452,20 +479,21 @@ impl Cpu {
                 let [h, l] = old.to_be_bytes();
                 self.write_mem(bus, sp.wrapping_add(1), h);
                 self.write_mem(bus, sp, l);
-                self.write_pair(2, u16::from_le_bytes([lo, hi]), index);
+                let val = u16::from_le_bytes([lo, hi]);
+                self.write_pair(2, val, index);
                 self.internal(2);
-                self.wz = sp;
+                self.wz = val;
             }
 
             // ALU A,r / ALU A,(HL) (под DD/FD — ALU A,(IX+d)/(IY+d))
             0x80..=0xBF => {
                 let src = op & 7;
                 let ctx = self.operand_ctx(bus, index, src == 6);
-                let val = self.get_reg_ctx(bus, src, ctx);
-                self.alu_op((op >> 3) & 7, val);
                 if ctx.mem.is_some() {
                     self.internal(5);
                 }
+                let val = self.get_reg_ctx(bus, src, ctx);
+                self.alu_op((op >> 3) & 7, val);
             }
             // ALU A,n
             0xC6 | 0xCE | 0xD6 | 0xDE | 0xE6 | 0xEE | 0xF6 | 0xFE => {
@@ -477,33 +505,33 @@ impl Cpu {
             op if op & 0xC7 == 0x04 => {
                 let idx = (op >> 3) & 7;
                 let ctx = self.operand_ctx(bus, index, idx == 6);
-                let val = self.get_reg_ctx(bus, idx, ctx);
-                let (res, flags) = alu::inc8(val);
-                self.set_reg_ctx(bus, idx, res, ctx);
-                self.f = (self.f & FLAG_C) | flags;
-                self.q = true;
-                if idx == 6 {
-                    self.internal(1);
-                }
                 if ctx.mem.is_some() {
                     self.internal(5);
                 }
+                let val = self.get_reg_ctx(bus, idx, ctx);
+                let (res, flags) = alu::inc8(val);
+                if idx == 6 {
+                    self.internal(1);
+                }
+                self.set_reg_ctx(bus, idx, res, ctx);
+                self.f = (self.f & FLAG_C) | flags;
+                self.q = true;
             }
             // DEC r / DEC (HL) / DEC (IX+d)
             op if op & 0xC7 == 0x05 => {
                 let idx = (op >> 3) & 7;
                 let ctx = self.operand_ctx(bus, index, idx == 6);
-                let val = self.get_reg_ctx(bus, idx, ctx);
-                let (res, flags) = alu::dec8(val);
-                self.set_reg_ctx(bus, idx, res, ctx);
-                self.f = (self.f & FLAG_C) | flags;
-                self.q = true;
-                if idx == 6 {
-                    self.internal(1);
-                }
                 if ctx.mem.is_some() {
                     self.internal(5);
                 }
+                let val = self.get_reg_ctx(bus, idx, ctx);
+                let (res, flags) = alu::dec8(val);
+                if idx == 6 {
+                    self.internal(1);
+                }
+                self.set_reg_ctx(bus, idx, res, ctx);
+                self.f = (self.f & FLAG_C) | flags;
+                self.q = true;
             }
 
             // RLCA / RRCA / RLA / RRA
@@ -601,15 +629,14 @@ impl Cpu {
             }
             // DJNZ e
             0x10 => {
+                self.internal(1);
                 let e = self.read_mem(bus, self.pc);
                 self.pc = self.pc.wrapping_add(1);
                 self.b = self.b.wrapping_sub(1);
                 if self.b != 0 {
-                    self.internal(6);
+                    self.internal(5);
                     self.pc = self.pc.wrapping_add(e as i8 as u16);
                     self.wz = self.pc;
-                } else {
-                    self.internal(1);
                 }
             }
             // CALL nn
@@ -648,7 +675,9 @@ impl Cpu {
                 self.wz = self.pc;
             }
 
-            _ => unimplemented!("opcode {op:#04x}"),
+            // Все 256 опкодов основной страницы покрыты выше; CB/ED/DD/FD
+            // перехватываются в execute до вызова exec_main.
+            _ => unreachable!("opcode {op:#04x}"),
         }
     }
 

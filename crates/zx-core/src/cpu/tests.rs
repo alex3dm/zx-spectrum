@@ -512,7 +512,7 @@ fn ex_sp_hl_timing_and_wz() {
     cpu.step(&mut bus);
     assert_eq!(
         (cpu.h, cpu.l, cpu.sp, cpu.tstates, cpu.wz, cpu.f),
-        (0x12, 0x34, 0x4000, 19, 0x4000, 0x5A)
+        (0x12, 0x34, 0x4000, 19, 0x1234, 0x5A)
     );
     assert_eq!((bus.mem[0x4000], bus.mem[0x4001]), (0xCD, 0xAB));
     let kinds_addrs: Vec<(Kind, u16, u8)> =
@@ -527,6 +527,28 @@ fn ex_sp_hl_timing_and_wz() {
             (Kind::Write, 0x4000, 0xCD),
         ]
     );
+}
+
+#[test]
+fn ex_sp_hl_wz_observed_by_bit_hl_xy() {
+    let mut bus = TestBus::new();
+    // EX (SP),HL; BIT 0,(HL)
+    bus.mem[..3].copy_from_slice(&[0xE3, 0xCB, 0x46]);
+    bus.mem[0x4000] = 0x34;
+    bus.mem[0x4001] = 0x28; // значение со стека = 0x2834 -> новый HL и WZ
+    let mut cpu = Cpu::new();
+    cpu.sp = 0x4000;
+    cpu.h = 0x40;
+    cpu.l = 0x00;
+    cpu.f = 0;
+    cpu.step(&mut bus);
+    assert_eq!((cpu.h, cpu.l, cpu.wz), (0x28, 0x34, 0x2834));
+    // HL = 0x2834; BIT 0,(HL) читает 0x01: X/Y из старшего байта WZ=0x28
+    bus.mem[0x2834] = 0x01;
+    cpu.step(&mut bus);
+    // H=0x10, X/Y=0x28 (если бы WZ был старым SP=0x4000, X/Y были бы 0)
+    assert_eq!((cpu.f, cpu.wz), (FLAG_H | FLAG_X | FLAG_Y, 0x2834));
+    assert_eq!(bus.log.last().unwrap().addr, 0x2834);
 }
 
 #[test]
@@ -818,7 +840,7 @@ fn inc_dec_all_registers() {
 
 #[test]
 fn inc_dec_hl_timing_and_accesses() {
-    // INC (HL) (0x34): 0x0F -> 0x10, H, 11 T; чтение t=4, запись t=7; старый C сохранён
+    // INC (HL) (0x34): 0x0F -> 0x10, H, 11 T; чтение t=4, internal(1), запись t=8
     let mut bus = TestBus::new();
     bus.mem[0] = 0x34;
     bus.mem[0x4000] = 0x0F;
@@ -849,7 +871,7 @@ fn inc_dec_hl_timing_and_accesses() {
                 wait: 0
             },
             Access {
-                t: 7,
+                t: 8,
                 kind: Kind::Write,
                 addr: 0x4000,
                 value: 0x10,
@@ -858,7 +880,7 @@ fn inc_dec_hl_timing_and_accesses() {
         ]
     );
 
-    // DEC (HL) (0x35): 0x80 -> 0x7F, Y|H|X|PV|N = 0x3E, 11 T
+    // DEC (HL) (0x35): 0x80 -> 0x7F, Y|H|X|PV|N = 0x3E, 11 T; запись t=8
     let mut bus = TestBus::new();
     bus.mem[0] = 0x35;
     bus.mem[0x4000] = 0x80;
@@ -873,7 +895,7 @@ fn inc_dec_hl_timing_and_accesses() {
     assert_eq!(
         bus.log[2],
         Access {
-            t: 7,
+            t: 8,
             kind: Kind::Write,
             addr: 0x4000,
             value: 0x7F,
@@ -986,7 +1008,7 @@ fn cb_rotates_reg_and_hl() {
         (cpu.b, cpu.f, cpu.tstates, cpu.r, cpu.q),
         (0x03, 0x05, 8, 2, true)
     ); // C|P
-    // RLC (HL) (CB 06): 15 T, чтение на t=8, запись на t=11
+    // RLC (HL) (CB 06): 15 T, чтение на t=8, internal(1), запись на t=12
     let mut bus = TestBus::new();
     bus.mem[..2].copy_from_slice(&[0xCB, 0x06]);
     bus.mem[0x4000] = 0x81;
@@ -997,7 +1019,7 @@ fn cb_rotates_reg_and_hl() {
     assert_eq!((bus.mem[0x4000], cpu.f, cpu.tstates), (0x03, 0x05, 15));
     assert_eq!(
         (bus.log[2].t, bus.log[2].kind, bus.log[3].t, bus.log[3].kind),
-        (8, Kind::Read, 11, Kind::Write)
+        (8, Kind::Read, 12, Kind::Write)
     );
     // SLL B (CB 30): вдвигает 1
     let mut bus = TestBus::new();
@@ -1137,7 +1159,7 @@ fn cb_rotates_hl_all_kinds() {
         );
         assert_eq!(
             (bus.log[2].t, bus.log[2].kind, bus.log[3].t, bus.log[3].kind),
-            (8, Kind::Read, 11, Kind::Write),
+            (8, Kind::Read, 12, Kind::Write),
             "opcode {op:#04x}"
         );
     }
@@ -1277,7 +1299,8 @@ fn cb_res_set_regs_and_hl() {
     );
     assert_eq!((cpu.f, cpu.wz, cpu.q, cpu.tstates), (0x5A, 0, false, 56));
 
-    // RES/SET (HL) для всех битов: 15 T, чтение t=8, запись t=11, флаги/WZ неизменны, q=false
+    // RES/SET (HL) для всех битов: 15 T, чтение t=8, internal(1), запись t=12,
+    // флаги/WZ неизменны, q=false
     for bit in 0u8..8 {
         let mut bus = TestBus::new();
         bus.mem[..2].copy_from_slice(&[0xCB, 0x80 | (bit << 3) | 6]); // RES bit,(HL)
@@ -1295,7 +1318,7 @@ fn cb_res_set_regs_and_hl() {
         );
         assert_eq!(
             (bus.log[2].t, bus.log[2].kind, bus.log[3].t, bus.log[3].kind),
-            (8, Kind::Read, 11, Kind::Write)
+            (8, Kind::Read, 12, Kind::Write)
         );
 
         let mut bus = TestBus::new();
@@ -1368,7 +1391,8 @@ fn jp_jr_djnz_flow_and_timing() {
     cpu.pc = 0xFFFF;
     cpu.step(&mut bus);
     assert_eq!((cpu.pc, cpu.tstates), (0xFFFF, 12));
-    // DJNZ -2 (10 FE) из 0x8000: B=2 -> 13 T с переходом; B=1 -> 8 T без
+    // DJNZ -2 (10 FE) из 0x8000: fetch 4 T, internal(1), чтение e на t=5 (3 T):
+    // B=2 -> 13 T с переходом (+5 T); B=1 -> 8 T без
     let mut bus = TestBus::new();
     bus.mem[0x8000..0x8002].copy_from_slice(&[0x10, 0xFE]);
     let mut cpu = Cpu::new();
@@ -1376,8 +1400,21 @@ fn jp_jr_djnz_flow_and_timing() {
     cpu.b = 2;
     cpu.step(&mut bus);
     assert_eq!((cpu.b, cpu.pc, cpu.tstates), (1, 0x8000, 13));
+    assert_eq!(
+        (
+            bus.log[1].t,
+            bus.log[1].kind,
+            bus.log[1].addr,
+            bus.log[1].value
+        ),
+        (5, Kind::Read, 0x8001, 0xFE)
+    );
     cpu.step(&mut bus);
     assert_eq!((cpu.b, cpu.pc, cpu.tstates), (0, 0x8002, 21));
+    assert_eq!(
+        (bus.log[3].t, bus.log[3].kind, bus.log[3].addr),
+        (18, Kind::Read, 0x8001)
+    );
     // JP NZ,0x1234 при Z=1: 10 T, PC=0x0003
     let mut bus = TestBus::new();
     bus.mem[..3].copy_from_slice(&[0xC2, 0x34, 0x12]);
@@ -2774,7 +2811,7 @@ fn ini_and_otir_flags_and_repeat() {
             bus.log[3].kind,
             bus.log[3].t
         ),
-        (Kind::In, 0x1000, 8, Kind::Write, 12)
+        (Kind::In, 0x1000, 9, Kind::Write, 13)
     );
     // OTIR (ED B3): B=2, C=0xFE -> порты 0x02FE, 0x01FE; 21 T + 16 T
     let mut bus = TestBus::new();
@@ -3141,7 +3178,7 @@ fn cpd_cpdr_flags_wz_wrap_and_match_stop() {
 fn ind_indr_semantics_flags_repeat_and_wz() {
     // IND (ED AA): B=2, C=0xFE, порт BC=0x02FE -> 0x02 в [HL=0]; HL-- с обёрткой, B=1;
     // H=C=0 (C-1=0xFD +2=0xFF без переноса), PV=1, SZYX=0, N=0 -> F=0x04;
-    // WZ=BC_old-1=0x02FD; In t=8, Write t=12; 16 T.
+    // WZ=BC_old-1=0x02FD; In t=9, Write t=13; 16 T.
     let mut bus = TestBus::new();
     bus.mem[0x8000..0x8002].copy_from_slice(&[0xED, 0xAA]);
     bus.io_in[0x02FE] = 0x02;
@@ -3183,11 +3220,11 @@ fn ind_indr_semantics_flags_repeat_and_wz() {
         ),
         (
             4,
-            8,
+            9,
             Kind::In,
             0x02FE,
             0x02,
-            12,
+            13,
             Kind::Write,
             0x0000,
             0x02,
@@ -3229,7 +3266,7 @@ fn ind_indr_semantics_flags_repeat_and_wz() {
             bus.log[7].kind,
             bus.log[7].addr
         ),
-        (29, Kind::In, 0x01FE, 33, Kind::Write, 0x4000)
+        (30, Kind::In, 0x01FE, 34, Kind::Write, 0x4000)
     );
 }
 
@@ -3237,7 +3274,7 @@ fn ind_indr_semantics_flags_repeat_and_wz() {
 fn outi_outd_otir_otdr_semantics_flags_and_wz() {
     // OUTI (ED A3): [HL=0x4000]=0x80 -> порт BC=0x817F (B до декремента), B'=0x80, HL=0x4001;
     // C+1=0x80 +0x80 -> перенос H|C; S (B'.7), N (val.7), PV parity(0^0x80)=odd -> 0; F=0x93;
-    // WZ=BC_after+1=0x807F+1=0x8080; Read t=8, Out t=11; 16 T.
+    // WZ=BC_after+1=0x807F+1=0x8080; Read t=9, Out t=12; 16 T.
     let mut bus = TestBus::new();
     bus.mem[0x8000..0x8002].copy_from_slice(&[0xED, 0xA3]);
     bus.mem[0x4000] = 0x80;
@@ -3287,7 +3324,7 @@ fn outi_outd_otir_otdr_semantics_flags_and_wz() {
             bus.log[3].addr,
             bus.log[3].value
         ),
-        (4, 8, Kind::Read, 0x4000, 0x80, 11, Kind::Out, 0x817F, 0x80)
+        (4, 9, Kind::Read, 0x4000, 0x80, 12, Kind::Out, 0x817F, 0x80)
     );
 
     // OUTD (ED AB): [HL=0x4000]=0xFF, B=0x09,C=0x01 -> B'=0x08, HL=0x3FFF;
@@ -3318,7 +3355,7 @@ fn outi_outd_otir_otdr_semantics_flags_and_wz() {
             bus.log[3].addr,
             bus.log[3].value
         ),
-        (8, Kind::Read, 0x4000, 11, Kind::Out, 0x0901, 0xFF)
+        (9, Kind::Read, 0x4000, 12, Kind::Out, 0x0901, 0xFF)
     );
 
     // OTDR (ED BB): B=2,C=0xFE, [0x4001]=0x11, [0x4000]=0x22 -> порты 0x02FE, 0x01FE;
@@ -3361,7 +3398,7 @@ fn outi_outd_otir_otdr_semantics_flags_and_wz() {
             bus.log[6].t,
             bus.log[7].t
         ),
-        (8, Kind::Read, 0x4001, 11, 29, 32)
+        (9, Kind::Read, 0x4001, 12, 30, 33)
     );
 }
 
@@ -3416,7 +3453,7 @@ fn block_io_flags_gimeno_vectors() {
                     bus.log[3].addr,
                     bus.log[3].value
                 ),
-                (Kind::In, 8, bc_old, val, Kind::Write, 12, 0x4000, val),
+                (Kind::In, 9, bc_old, val, Kind::Write, 13, 0x4000, val),
                 "case {idx}: op={op:#04x}"
             );
         } else {
@@ -3431,7 +3468,7 @@ fn block_io_flags_gimeno_vectors() {
                     bus.log[3].addr,
                     bus.log[3].value
                 ),
-                (Kind::Read, 8, 0x4000, val, Kind::Out, 11, bc_old, val),
+                (Kind::Read, 9, 0x4000, val, Kind::Out, 12, bc_old, val),
                 "case {idx}: op={op:#04x}"
             );
         }
@@ -4217,7 +4254,7 @@ fn indexed_stack_ex_sp_and_16bit_loads() {
         (0xABCD, 0x4000, 14, 2)
     );
 
-    // EX (SP),IX (DD E3): 23 T, WZ=старый SP, q=false
+    // EX (SP),IX (DD E3): 23 T, WZ=значение со стека (новый IX), q=false
     let mut bus = TestBus::new();
     bus.mem[..2].copy_from_slice(&[0xDD, 0xE3]);
     bus.mem[0x4000] = 0x78;
@@ -4238,7 +4275,7 @@ fn indexed_stack_ex_sp_and_16bit_loads() {
             cpu.r,
             cpu.q
         ),
-        (0x5678, 0x34, 0x12, 0x4000, 0x4000, 23, 2, false)
+        (0x5678, 0x34, 0x12, 0x4000, 0x5678, 23, 2, false)
     );
     // FD EX (SP),IY
     let mut bus = TestBus::new();
@@ -4257,7 +4294,7 @@ fn indexed_stack_ex_sp_and_16bit_loads() {
             cpu.wz,
             cpu.tstates
         ),
-        (0x5678, 0x34, 0x12, 0x4000, 23)
+        (0x5678, 0x34, 0x12, 0x5678, 23)
     );
 
     // LD (nn),IX (DD 22): 20 T, WZ=nn+1, lo-hi order
@@ -4672,6 +4709,20 @@ fn indexed_memory_load_forms_and_hl_normal_behavior() {
         (0x5A, 0x4000, 0x4002, 19, 2, false)
     );
     assert_eq!((cpu.h, cpu.l), (0x11, 0x22));
+    // d читается на t=8 (3 T), internal(5), затем чтение (IX+d) на t=16
+    assert_eq!(
+        (
+            bus.log[2].t,
+            bus.log[2].kind,
+            bus.log[2].addr,
+            bus.log[2].value,
+            bus.log[3].t,
+            bus.log[3].kind,
+            bus.log[3].addr,
+            bus.log[3].value
+        ),
+        (8, Kind::Read, 0x0002, 0x02, 16, Kind::Read, 0x4002, 0x5A)
+    );
     // LD L,(IX+1): DD 6E 01 -> L, обычный L
     let mut bus = TestBus::new();
     bus.mem[..3].copy_from_slice(&[0xDD, 0x6E, 0x01]);
@@ -4706,6 +4757,19 @@ fn indexed_memory_load_forms_and_hl_normal_behavior() {
         (bus.mem[0x4002], cpu.wz, cpu.tstates, cpu.r),
         (0xAB, 0x4002, 19, 2)
     );
+    // d на t=8, internal(5), запись (IX+d) на t=16
+    assert_eq!(
+        (
+            bus.log[2].t,
+            bus.log[2].kind,
+            bus.log[2].addr,
+            bus.log[3].t,
+            bus.log[3].kind,
+            bus.log[3].addr,
+            bus.log[3].value
+        ),
+        (8, Kind::Read, 0x0002, 16, Kind::Write, 0x4002, 0xAB)
+    );
     let mut bus = TestBus::new();
     bus.mem[..3].copy_from_slice(&[0xDD, 0x74, 0x02]);
     let mut cpu = Cpu::new();
@@ -4733,7 +4797,7 @@ fn indexed_memory_load_forms_and_hl_normal_behavior() {
     cpu.step(&mut bus);
     assert_eq!((bus.mem[0x3FFE], cpu.wz, cpu.tstates), (0xEE, 0x3FFE, 19));
 
-    // LD (IX+d),n (DD 36 d n): 19 T, d читается сразу после опкода, затем n
+    // LD (IX+d),n (DD 36 d n): 19 T, d на t=8, n на t=11, internal(2), запись на t=16
     let mut bus = TestBus::new();
     bus.mem[..4].copy_from_slice(&[0xDD, 0x36, 0x02, 0x5A]);
     let mut cpu = Cpu::new();
@@ -4756,7 +4820,7 @@ fn indexed_memory_load_forms_and_hl_normal_behavior() {
     );
     assert_eq!(
         (bus.log[4].t, bus.log[4].kind, bus.log[4].addr),
-        (14, Kind::Write, 0x4002)
+        (16, Kind::Write, 0x4002)
     );
     // FD 36 FE 77: отрицательное смещение
     let mut bus = TestBus::new();
@@ -4796,6 +4860,20 @@ fn indexed_alu_and_inc_dec_memory_forms() {
             (exp_a, exp_f, 19, true, 0x4002, 2),
             "alu {alu_op}"
         );
+        // d на t=8, internal(5), чтение (IX+d) на t=16
+        assert_eq!(
+            (
+                bus.log[2].t,
+                bus.log[2].kind,
+                bus.log[2].addr,
+                bus.log[3].t,
+                bus.log[3].kind,
+                bus.log[3].addr,
+                bus.log[3].value
+            ),
+            (8, Kind::Read, 0x0002, 16, Kind::Read, 0x4002, 0x01),
+            "alu {alu_op}"
+        );
     }
     // ADC/SBC используют старый C
     let mut bus = TestBus::new();
@@ -4828,6 +4906,35 @@ fn indexed_alu_and_inc_dec_memory_forms() {
         (bus.mem[0x5005], cpu.f, cpu.tstates, cpu.q, cpu.wz),
         (0x10, FLAG_C | FLAG_H, 23, true, 0x5005)
     );
+    // d на t=8, internal(5), чтение на t=16, internal(1), запись на t=20
+    assert_eq!(
+        (
+            bus.log[2].t,
+            bus.log[2].kind,
+            bus.log[2].addr,
+            bus.log[3].t,
+            bus.log[3].kind,
+            bus.log[3].addr,
+            bus.log[3].value,
+            bus.log[4].t,
+            bus.log[4].kind,
+            bus.log[4].addr,
+            bus.log[4].value
+        ),
+        (
+            8,
+            Kind::Read,
+            0x0002,
+            16,
+            Kind::Read,
+            0x5005,
+            0x0F,
+            20,
+            Kind::Write,
+            0x5005,
+            0x10
+        )
+    );
     let mut bus = TestBus::new();
     bus.mem[..3].copy_from_slice(&[0xFD, 0x35, 0x05]);
     bus.mem[0x5005] = 0x80;
@@ -4838,6 +4945,18 @@ fn indexed_alu_and_inc_dec_memory_forms() {
     assert_eq!(
         (bus.mem[0x5005], cpu.f, cpu.tstates, cpu.q, cpu.wz),
         (0x7F, 0x3F, 23, true, 0x5005)
+    );
+    assert_eq!(
+        (
+            bus.log[2].t,
+            bus.log[2].kind,
+            bus.log[3].t,
+            bus.log[3].kind,
+            bus.log[4].t,
+            bus.log[4].kind,
+            bus.log[4].value
+        ),
+        (8, Kind::Read, 16, Kind::Read, 20, Kind::Write, 0x7F)
     );
 }
 
@@ -5239,30 +5358,17 @@ fn im2_vector_and_im0() {
         (0x8000, 0xFEFE, 19, false, false, 1)
     );
     assert_eq!(
-        (
-            bus.log[0].kind,
-            bus.log[0].t,
-            bus.log[1].kind,
-            bus.log[1].addr,
-            bus.log[1].t,
-            bus.log[2].kind,
-            bus.log[2].addr,
-            bus.log[2].t,
-            bus.log[3].t,
-            bus.log[4].t
-        ),
-        (
-            Kind::IntAck,
-            0,
-            Kind::Read,
-            0x10FF,
-            7,
-            Kind::Read,
-            0x1100,
-            10,
-            13,
-            16
-        )
+        bus.log
+            .iter()
+            .map(|a| (a.t, a.kind, a.addr, a.value))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, Kind::IntAck, 0, 0xFF),
+            (7, Kind::Write, 0xFEFF, 0x12),
+            (10, Kind::Write, 0xFEFE, 0x34),
+            (13, Kind::Read, 0x10FF, 0x00),
+            (16, Kind::Read, 0x1100, 0x80),
+        ]
     );
     // IM 0: байт шины 0xFF -> RST 38 (13 T)
     let mut bus = TestBus::new();
@@ -5287,6 +5393,53 @@ fn im2_vector_and_im0() {
     assert_eq!(
         (cpu.pc, cpu.sp, cpu.tstates, cpu.iff1, cpu.iff2),
         (0x1234, 0xFF00, 7, false, false)
+    );
+}
+
+#[test]
+fn im2_sp_overlaps_vector_table() {
+    // I=0x10, ack=0xFF -> адрес вектора 0x10FF. SP=0x1101: push пишет 0x12
+    // в 0x1100 и 0x34 в 0x10FF; чтения вектора возвращают записанные байты
+    // (lo=0x34 из 0x10FF, hi=0x12 из 0x1100) -> PC=0x1234, итого 19 T.
+    let mut bus = TestBus::new();
+    bus.int_ack_byte = 0xFF;
+    bus.int_windows.push((0, 1));
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x1234;
+    cpu.sp = 0x1101;
+    cpu.im = 2;
+    cpu.i = 0x10;
+    cpu.iff1 = true;
+    cpu.iff2 = true;
+    cpu.q = true;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (
+            cpu.pc,
+            cpu.sp,
+            cpu.tstates,
+            cpu.iff1,
+            cpu.iff2,
+            cpu.r,
+            cpu.q
+        ),
+        (0x1234, 0x10FF, 19, false, false, 1, false)
+    );
+    assert_eq!((bus.mem[0x10FF], bus.mem[0x1100]), (0x34, 0x12));
+    let log: Vec<(u64, Kind, u16, u8)> = bus
+        .log
+        .iter()
+        .map(|a| (a.t, a.kind, a.addr, a.value))
+        .collect();
+    assert_eq!(
+        log,
+        vec![
+            (0, Kind::IntAck, 0, 0xFF),
+            (7, Kind::Write, 0x1100, 0x12),
+            (10, Kind::Write, 0x10FF, 0x34),
+            (13, Kind::Read, 0x10FF, 0x34),
+            (16, Kind::Read, 0x1100, 0x12),
+        ]
     );
 }
 
@@ -5423,9 +5576,18 @@ fn nmi_and_retn_restore_iff() {
         (0x0066, 0xFEFE, 11, false, true, 6)
     );
     assert_eq!((bus.mem[0xFEFF], bus.mem[0xFEFE]), (0x12, 0x34));
+    let nmi_log: Vec<(u64, Kind, u16, u8)> = bus
+        .log
+        .iter()
+        .map(|a| (a.t, a.kind, a.addr, a.value))
+        .collect();
     assert_eq!(
-        (bus.log[0].t, bus.log[1].t, bus.log[0].kind, bus.log[1].kind),
-        (5, 8, Kind::Write, Kind::Write)
+        nmi_log,
+        vec![
+            (0, Kind::Fetch, 0x1234, 0x00),
+            (5, Kind::Write, 0xFEFF, 0x12),
+            (8, Kind::Write, 0xFEFE, 0x34),
+        ]
     );
     cpu.step(&mut bus); // RETN: возврат 0x1234, IFF1=IFF2=true, 14 T
     assert_eq!(
@@ -5711,8 +5873,47 @@ fn nmi_priority_over_int_and_keeps_ei_delay() {
         (0x0066, 0xFEFE, 11, false, true, true, false, 0)
     );
     assert_eq!((bus.mem[0xFEFF], bus.mem[0xFEFE]), (0x12, 0x34));
-    assert_eq!((bus.log[0].t, bus.log[1].t), (5, 8));
-    assert!(bus.log.iter().all(|a| a.kind == Kind::Write));
+    assert_eq!(
+        bus.log
+            .iter()
+            .map(|a| (a.t, a.kind, a.addr, a.value))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, Kind::Fetch, 0x1234, 0x00),
+            (5, Kind::Write, 0xFEFF, 0x12),
+            (8, Kind::Write, 0xFEFE, 0x34),
+        ]
+    );
+}
+
+#[test]
+fn nmi_fetch_wait_extends_m_cycle() {
+    let mut bus = TestBus::new();
+    bus.wait = 2;
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x1234;
+    cpu.sp = 0xFF00;
+    cpu.r = 0xFF;
+    cpu.request_nmi();
+    cpu.step(&mut bus);
+    // Выборка M1: 4+2=6 T, internal(1) -> t=7; записи 3+2=5 T каждая -> 17 T.
+    assert_eq!(
+        (cpu.pc, cpu.sp, cpu.tstates, cpu.r),
+        (0x0066, 0xFEFE, 17, 0x80)
+    );
+    let log: Vec<(u64, Kind, u16, u8, u32)> = bus
+        .log
+        .iter()
+        .map(|a| (a.t, a.kind, a.addr, a.value, a.wait))
+        .collect();
+    assert_eq!(
+        log,
+        vec![
+            (0, Kind::Fetch, 0x1234, 0x00, 2),
+            (7, Kind::Write, 0xFEFF, 0x12, 2),
+            (12, Kind::Write, 0xFEFE, 0x34, 2),
+        ]
+    );
 }
 
 #[test]

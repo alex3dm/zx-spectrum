@@ -130,6 +130,8 @@ pub(super) enum Rot {
     Srl,
 }
 
+/// Вращение/сдвиг `v`; `carry_in` используется только для `Rot::Rl` и
+/// `Rot::Rr`, остальные виды его игнорируют.
 pub(super) fn rotate(kind: Rot, v: u8, carry_in: bool) -> (u8, u8) {
     let (res, carry) = match kind {
         Rot::Rlc => {

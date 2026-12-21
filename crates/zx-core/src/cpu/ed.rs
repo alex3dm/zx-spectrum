@@ -198,15 +198,15 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             }
         }
 
-        // INI/IND/INIR/INDR (A2/AA/B2/BA): 16 T (In t=8, write t=12, 1 internal).
+        // INI/IND/INIR/INDR (A2/AA/B2/BA): 16 T (1 internal t=8..9, In t=9, write t=13).
         0xA2 | 0xAA | 0xB2 | 0xBA => {
             let dec = op & 0x08 != 0;
             let repeat = op & 0x10 != 0;
             let bc_old = u16::from_be_bytes([cpu.b, cpu.c]);
             let hl = u16::from_be_bytes([cpu.h, cpu.l]);
+            cpu.internal(1);
             let val = cpu.io_read(bus, bc_old);
             cpu.write_mem(bus, hl, val);
-            cpu.internal(1);
             let new_b = cpu.b.wrapping_sub(1);
             cpu.b = new_b;
             let delta = if dec { u16::MAX } else { 1 };
@@ -222,15 +222,15 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             }
         }
 
-        // OUTI/OUTD/OTIR/OTDR (A3/AB/B3/BB): 16 T (read t=8, Out t=11, 1 internal).
+        // OUTI/OUTD/OTIR/OTDR (A3/AB/B3/BB): 16 T (1 internal t=8..9, read t=9, Out t=12).
         0xA3 | 0xAB | 0xB3 | 0xBB => {
             let dec = op & 0x08 != 0;
             let repeat = op & 0x10 != 0;
             let hl = u16::from_be_bytes([cpu.h, cpu.l]);
             let port = u16::from_be_bytes([cpu.b, cpu.c]);
+            cpu.internal(1);
             let val = cpu.read_mem(bus, hl);
             cpu.io_write(bus, port, val);
-            cpu.internal(1);
             let new_b = cpu.b.wrapping_sub(1);
             cpu.b = new_b;
             let delta = if dec { u16::MAX } else { 1 };

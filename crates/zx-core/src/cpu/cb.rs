@@ -22,12 +22,12 @@ pub(super) fn exec_cb<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             };
             let value = cpu.get_reg(bus, z);
             let (res, flags) = alu::rotate(kind, value, cpu.f & FLAG_C != 0);
-            cpu.set_reg(bus, z, res);
-            cpu.f = flags;
-            cpu.q = true;
             if z == 6 {
                 cpu.internal(1);
             }
+            cpu.set_reg(bus, z, res);
+            cpu.f = flags;
+            cpu.q = true;
         }
         // BIT y,r/(HL): no register/memory write; X/Y from operand or WZ high byte
         1 => {
@@ -48,11 +48,11 @@ pub(super) fn exec_cb<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             } else {
                 value | mask
             };
-            cpu.set_reg(bus, z, res);
-            cpu.q = false;
             if z == 6 {
                 cpu.internal(1);
             }
+            cpu.set_reg(bus, z, res);
+            cpu.q = false;
         }
     }
 }
