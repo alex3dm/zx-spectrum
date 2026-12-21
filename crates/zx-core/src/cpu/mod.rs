@@ -1,6 +1,7 @@
 #[cfg(test)] pub mod test_support;
 #[cfg(test)] mod tests;
 mod alu;
+mod cb;
 
 use crate::bus::Bus;
 
@@ -56,6 +57,11 @@ impl Cpu {
         self.q = false;
         match op {
             0x00 => {}
+            // CB-префикс: второй байт — M1-цикл (R+1), исполнение в cb::exec_cb
+            0xCB => {
+                let op = self.fetch_opcode(bus);
+                cb::exec_cb(self, bus, op);
+            }
 
             // LD r,r' (0x76 = HALT исключён и реализуется в задаче 9)
             0x40..=0x7F if op != 0x76 => {
@@ -356,7 +362,7 @@ impl Cpu {
         u16::from_le_bytes([lo, hi])
     }
 
-    fn get_reg(&mut self, bus: &mut impl Bus, idx: u8) -> u8 {
+    fn get_reg<B: Bus + ?Sized>(&mut self, bus: &mut B, idx: u8) -> u8 {
         match idx {
             0 => self.b,
             1 => self.c,
@@ -373,7 +379,7 @@ impl Cpu {
         }
     }
 
-    fn set_reg(&mut self, bus: &mut impl Bus, idx: u8, val: u8) {
+    fn set_reg<B: Bus + ?Sized>(&mut self, bus: &mut B, idx: u8, val: u8) {
         match idx {
             0 => self.b = val,
             1 => self.c = val,
@@ -398,13 +404,13 @@ impl Cpu {
         op
     }
 
-    fn read_mem(&mut self, bus: &mut impl Bus, addr: u16) -> u8 {
+    fn read_mem<B: Bus + ?Sized>(&mut self, bus: &mut B, addr: u16) -> u8 {
         let (val, wait) = bus.read_mem(self.tstates, addr);
         self.tstates += 3 + u64::from(wait);
         val
     }
 
-    fn write_mem(&mut self, bus: &mut impl Bus, addr: u16, val: u8) {
+    fn write_mem<B: Bus + ?Sized>(&mut self, bus: &mut B, addr: u16, val: u8) {
         let wait = bus.write_mem(self.tstates, addr, val);
         self.tstates += 3 + u64::from(wait);
     }

@@ -73,3 +73,45 @@ pub(super) fn dec8(v: u8) -> (u8, u8) {
 pub(super) fn parity(v: u8) -> bool {
     v.count_ones() & 1 == 0
 }
+
+#[derive(Clone, Copy)]
+pub(super) enum Rot { Rlc, Rrc, Rl, Rr, Sla, Sra, Sll, Srl }
+
+pub(super) fn rotate(kind: Rot, v: u8, carry_in: bool) -> (u8, u8) {
+    let (res, carry) = match kind {
+        Rot::Rlc => {
+            let c = v >> 7;
+            ((v << 1) | c, c != 0)
+        }
+        Rot::Rrc => {
+            let c = v & 1;
+            ((v >> 1) | (c << 7), c != 0)
+        }
+        Rot::Rl => {
+            let c = v >> 7;
+            ((v << 1) | u8::from(carry_in), c != 0)
+        }
+        Rot::Rr => {
+            let c = v & 1;
+            ((v >> 1) | (u8::from(carry_in) << 7), c != 0)
+        }
+        Rot::Sla => (v << 1, v & 0x80 != 0),
+        Rot::Sra => ((v >> 1) | (v & 0x80), v & 1 != 0),
+        Rot::Sll => ((v << 1) | 1, v & 0x80 != 0),
+        Rot::Srl => (v >> 1, v & 1 != 0),
+    };
+    let mut f = res & (FLAG_X | FLAG_Y);
+    if res & FLAG_S != 0 { f |= FLAG_S; }
+    if res == 0 { f |= FLAG_Z; }
+    if parity(res) { f |= FLAG_PV; }
+    if carry { f |= FLAG_C; }
+    (res, f)
+}
+
+pub(super) fn bit_flags(value: u8, bit: u8, xy_from: u8, old_f: u8) -> u8 {
+    (old_f & FLAG_C)
+        | FLAG_H
+        | (xy_from & (FLAG_X | FLAG_Y))
+        | if value & (1u8 << bit) == 0 { FLAG_Z | FLAG_PV } else { 0 }
+        | if bit == 7 && value & 0x80 != 0 { FLAG_S } else { 0 }
+}
