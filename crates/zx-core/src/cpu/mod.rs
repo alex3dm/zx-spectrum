@@ -3,6 +3,7 @@
 mod alu;
 mod cb;
 mod ed;
+mod ix;
 
 use crate::bus::Bus;
 
@@ -23,6 +24,15 @@ pub struct Cpu {
     /// Q: предыдущая инструкция меняла F (используется SCF/CCF, задача 3).
     pub q: bool,
     pub tstates: u64,
+}
+
+/// Контекст операндов основной страницы: в индексном режиме заменяет
+/// H/L на IXH/IXL (когда нет обращения к памяти) и (HL) на (IX+d)/(IY+d).
+#[derive(Clone, Copy)]
+struct OpCtx {
+    index: Option<ix::Index>,
+    /// Адрес (IX+d)/(IY+d), если инструкция использует этот операнд.
+    mem: Option<u16>,
 }
 
 impl Cpu {
@@ -57,7 +67,6 @@ impl Cpu {
         let prev_q = self.q;
         self.q = false;
         match op {
-            0x00 => {}
             // CB-префикс: второй байт — M1-цикл (R+1), исполнение в cb::exec_cb
             0xCB => {
                 let op = self.fetch_opcode(bus);
@@ -68,6 +77,53 @@ impl Cpu {
                 let op = self.fetch_opcode(bus);
                 ed::exec_ed(self, bus, op);
             }
+            // DD/FD: каждый префикс — отдельный M1 (4 T, R+1); действует
+            // последний из цепочки DD/FD. ED после них игнорирует префикс
+            // по смыслу, CB после них — всегда DDCB/FDCB.
+            0xDD | 0xFD => {
+                let mut index = if op == 0xDD { ix::Index::Ix } else { ix::Index::Iy };
+                loop {
+                    let next = self.fetch_opcode(bus);
+                    match next {
+                        0xDD => index = ix::Index::Ix,
+                        0xFD => index = ix::Index::Iy,
+                        0xCB => {
+                            ix::exec_ddcb(self, bus, index);
+                            break;
+                        }
+                        0xED => {
+                            let ed_op = self.fetch_opcode(bus);
+                            ed::exec_ed(self, bus, ed_op);
+                            break;
+                        }
+                        // SCF/CCF не зависят от индекса, но потребляют Q
+                        // предыдущей инструкции (до цепочки префиксов).
+                        0x37 | 0x3F => {
+                            self.exec_main(bus, next, Some(index), prev_q);
+                            break;
+                        }
+                        _ => {
+                            ix::exec_indexed(self, bus, index, next);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => self.exec_main(bus, op, None, prev_q),
+        }
+    }
+
+    /// Исполняет инструкцию основной страницы. `index = Some(..)` включает
+    /// подстановки DD/FD: HL↔IX/IY, H/L↔IXH/IXL, (HL)↔(IX+d)/(IY+d).
+    fn exec_main<B: Bus + ?Sized>(
+        &mut self,
+        bus: &mut B,
+        op: u8,
+        index: Option<ix::Index>,
+        prev_q: bool,
+    ) {
+        match op {
+            0x00 => {}
             // OUT (n),A / IN A,(n)
             0xD3 => {
                 let n = self.read_mem(bus, self.pc);
@@ -88,21 +144,29 @@ impl Cpu {
             0x40..=0x7F if op != 0x76 => {
                 let dst = (op >> 3) & 7;
                 let src = op & 7;
-                let val = self.get_reg(bus, src);
-                self.set_reg(bus, dst, val);
+                let ctx = self.operand_ctx(bus, index, dst == 6 || src == 6);
+                let val = self.get_reg_ctx(bus, src, ctx);
+                self.set_reg_ctx(bus, dst, val, ctx);
+                if ctx.mem.is_some() {
+                    self.internal(5);
+                }
             }
 
             // LD r,n
             0x06 | 0x0E | 0x16 | 0x1E | 0x26 | 0x2E | 0x3E => {
                 let val = self.read_mem(bus, self.pc);
                 self.pc = self.pc.wrapping_add(1);
-                self.set_reg(bus, (op >> 3) & 7, val);
+                self.set_reg_ctx(bus, (op >> 3) & 7, val, OpCtx { index, mem: None });
             }
-            // LD (HL),n
+            // LD (HL),n / LD (IX+d),n
             0x36 => {
+                let ctx = self.operand_ctx(bus, index, true);
                 let val = self.read_mem(bus, self.pc);
                 self.pc = self.pc.wrapping_add(1);
-                self.set_reg(bus, 6, val);
+                self.set_reg_ctx(bus, 6, val, ctx);
+                if ctx.mem.is_some() {
+                    self.internal(2);
+                }
             }
 
             // LD A,(BC) / LD A,(DE)
@@ -140,59 +204,93 @@ impl Cpu {
                 self.wz = (u16::from(self.a) << 8) | (addr.wrapping_add(1) & 0xFF);
             }
 
-            // LD dd,nn
+            // LD dd,nn (dd=HL под DD/FD — это IX/IY)
             0x01 | 0x11 | 0x21 | 0x31 => {
                 let val = self.read_imm16(bus);
-                let [hi, lo] = val.to_be_bytes();
-                match op {
-                    0x01 => { self.b = hi; self.c = lo; }
-                    0x11 => { self.d = hi; self.e = lo; }
-                    0x21 => { self.h = hi; self.l = lo; }
-                    _ => self.sp = val,
-                }
+                self.write_pair((op >> 4) & 3, val, index);
             }
-            // LD (nn),HL / LD HL,(nn)
+            // LD (nn),HL / LD HL,(nn) (под DD/FD — IX/IY)
             0x22 => {
                 let addr = self.read_imm16(bus);
-                self.write_mem(bus, addr, self.l);
-                self.write_mem(bus, addr.wrapping_add(1), self.h);
+                let val = self.read_pair(2, index);
+                let [hi, lo] = val.to_be_bytes();
+                self.write_mem(bus, addr, lo);
+                self.write_mem(bus, addr.wrapping_add(1), hi);
                 self.wz = addr.wrapping_add(1);
             }
             0x2A => {
                 let addr = self.read_imm16(bus);
-                self.l = self.read_mem(bus, addr);
-                self.h = self.read_mem(bus, addr.wrapping_add(1));
+                let lo = self.read_mem(bus, addr);
+                let hi = self.read_mem(bus, addr.wrapping_add(1));
+                self.write_pair(2, u16::from_le_bytes([lo, hi]), index);
                 self.wz = addr.wrapping_add(1);
             }
-            // LD SP,HL
+            // LD SP,HL (под DD/FD — LD SP,IX/IY)
             0xF9 => {
-                self.sp = u16::from_be_bytes([self.h, self.l]);
+                self.sp = self.read_pair(2, index);
                 self.internal(2);
             }
 
-            // PUSH BC/DE/HL/AF
+            // INC rr / DEC rr (rr=HL под DD/FD — IX/IY), 6 T (10 T с префиксом)
+            0x03 | 0x0B | 0x13 | 0x1B | 0x23 | 0x2B | 0x33 | 0x3B => {
+                let target = (op >> 4) & 3;
+                let val = self.read_pair(target, index);
+                let new = if op & 0x08 != 0 {
+                    val.wrapping_sub(1)
+                } else {
+                    val.wrapping_add(1)
+                };
+                self.write_pair(target, new, index);
+                self.internal(2);
+            }
+            // ADD HL,ss (под DD/FD — ADD IX/IY,ss), 11 T (15 T с префиксом).
+            // S,Z,P/V сохраняются, H/C — переносы битов 11/15, N=0,
+            // X/Y — из старшего байта результата, WZ = старый HL/IX/IY + 1.
+            0x09 | 0x19 | 0x29 | 0x39 => {
+                let hl = self.read_pair(2, index);
+                let ss = self.read_pair((op >> 4) & 3, index);
+                let res = hl.wrapping_add(ss);
+                let mut f = self.f & (FLAG_S | FLAG_Z | FLAG_PV);
+                f |= ((res >> 8) as u8) & (FLAG_X | FLAG_Y);
+                if u32::from(hl & 0x0FFF) + u32::from(ss & 0x0FFF) > 0x0FFF {
+                    f |= FLAG_H;
+                }
+                if u32::from(hl) + u32::from(ss) > 0xFFFF {
+                    f |= FLAG_C;
+                }
+                self.write_pair(2, res, index);
+                self.f = f;
+                self.q = true;
+                self.wz = hl.wrapping_add(1);
+                self.internal(7);
+            }
+
+            // PUSH BC/DE/HL/AF (HL под DD/FD — IX/IY)
             0xC5 | 0xD5 | 0xE5 | 0xF5 => {
                 let val = match op {
-                    0xC5 => u16::from_be_bytes([self.b, self.c]),
-                    0xD5 => u16::from_be_bytes([self.d, self.e]),
-                    0xE5 => u16::from_be_bytes([self.h, self.l]),
+                    0xC5 => self.read_pair(0, index),
+                    0xD5 => self.read_pair(1, index),
+                    0xE5 => self.read_pair(2, index),
                     _ => u16::from_be_bytes([self.a, self.f]),
                 };
                 self.push16(bus, val);
             }
-            // POP BC/DE/HL/AF
+            // POP BC/DE/HL/AF (HL под DD/FD — IX/IY; POP AF не затрагивается)
             0xC1 | 0xD1 | 0xE1 | 0xF1 => {
                 let val = self.pop16(bus);
-                let [hi, lo] = val.to_be_bytes();
                 match op {
-                    0xC1 => { self.b = hi; self.c = lo; }
-                    0xD1 => { self.d = hi; self.e = lo; }
-                    0xE1 => { self.h = hi; self.l = lo; }
-                    _ => { self.a = hi; self.f = lo; }
+                    0xC1 => self.write_pair(0, val, index),
+                    0xD1 => self.write_pair(1, val, index),
+                    0xE1 => self.write_pair(2, val, index),
+                    _ => {
+                        let [hi, lo] = val.to_be_bytes();
+                        self.a = hi;
+                        self.f = lo;
+                    }
                 }
             }
 
-            // EX DE,HL
+            // EX DE,HL (префикс DD/FD не меняет смысл)
             0xEB => {
                 std::mem::swap(&mut self.d, &mut self.h);
                 std::mem::swap(&mut self.e, &mut self.l);
@@ -202,7 +300,7 @@ impl Cpu {
                 std::mem::swap(&mut self.a, &mut self.a_alt);
                 std::mem::swap(&mut self.f, &mut self.f_alt);
             }
-            // EXX
+            // EXX (префикс DD/FD не меняет смысл)
             0xD9 => {
                 std::mem::swap(&mut self.b, &mut self.b_alt);
                 std::mem::swap(&mut self.c, &mut self.c_alt);
@@ -211,24 +309,30 @@ impl Cpu {
                 std::mem::swap(&mut self.h, &mut self.h_alt);
                 std::mem::swap(&mut self.l, &mut self.l_alt);
             }
-            // EX (SP),HL
+            // EX (SP),HL (под DD/FD — EX (SP),IX/IY)
             0xE3 => {
                 let sp = self.sp;
                 let lo = self.read_mem(bus, sp);
                 let hi = self.read_mem(bus, sp.wrapping_add(1));
                 self.internal(1);
-                self.write_mem(bus, sp.wrapping_add(1), self.h);
-                self.write_mem(bus, sp, self.l);
-                self.h = hi;
-                self.l = lo;
+                let old = self.read_pair(2, index);
+                let [h, l] = old.to_be_bytes();
+                self.write_mem(bus, sp.wrapping_add(1), h);
+                self.write_mem(bus, sp, l);
+                self.write_pair(2, u16::from_le_bytes([lo, hi]), index);
                 self.internal(2);
                 self.wz = sp;
             }
 
-            // ALU A,r / ALU A,(HL)
+            // ALU A,r / ALU A,(HL) (под DD/FD — ALU A,(IX+d)/(IY+d))
             0x80..=0xBF => {
-                let val = self.get_reg(bus, op & 7);
+                let src = op & 7;
+                let ctx = self.operand_ctx(bus, index, src == 6);
+                let val = self.get_reg_ctx(bus, src, ctx);
                 self.alu_op((op >> 3) & 7, val);
+                if ctx.mem.is_some() {
+                    self.internal(5);
+                }
             }
             // ALU A,n
             0xC6 | 0xCE | 0xD6 | 0xDE | 0xE6 | 0xEE | 0xF6 | 0xFE => {
@@ -236,25 +340,29 @@ impl Cpu {
                 self.pc = self.pc.wrapping_add(1);
                 self.alu_op((op >> 3) & 7, val);
             }
-            // INC r / INC (HL)
+            // INC r / INC (HL) / INC (IX+d)
             op if op & 0xC7 == 0x04 => {
                 let idx = (op >> 3) & 7;
-                let val = self.get_reg(bus, idx);
+                let ctx = self.operand_ctx(bus, index, idx == 6);
+                let val = self.get_reg_ctx(bus, idx, ctx);
                 let (res, flags) = alu::inc8(val);
-                self.set_reg(bus, idx, res);
+                self.set_reg_ctx(bus, idx, res, ctx);
                 self.f = (self.f & FLAG_C) | flags;
                 self.q = true;
                 if idx == 6 { self.internal(1); }
+                if ctx.mem.is_some() { self.internal(5); }
             }
-            // DEC r / DEC (HL)
+            // DEC r / DEC (HL) / DEC (IX+d)
             op if op & 0xC7 == 0x05 => {
                 let idx = (op >> 3) & 7;
-                let val = self.get_reg(bus, idx);
+                let ctx = self.operand_ctx(bus, index, idx == 6);
+                let val = self.get_reg_ctx(bus, idx, ctx);
                 let (res, flags) = alu::dec8(val);
-                self.set_reg(bus, idx, res);
+                self.set_reg_ctx(bus, idx, res, ctx);
                 self.f = (self.f & FLAG_C) | flags;
                 self.q = true;
                 if idx == 6 { self.internal(1); }
+                if ctx.mem.is_some() { self.internal(5); }
             }
 
             // RLCA / RRCA / RLA / RRA
@@ -326,9 +434,9 @@ impl Cpu {
                     self.pc = nn;
                 }
             }
-            // JP (HL)
+            // JP (HL) (под DD/FD — JP (IX)/(IY))
             0xE9 => {
-                self.pc = u16::from_be_bytes([self.h, self.l]);
+                self.pc = self.read_pair(2, index);
             }
             // JR e
             0x18 => {
@@ -453,6 +561,26 @@ impl Cpu {
         self.q = true;
     }
 
+    /// Подготавливает контекст операнда: для индексной формы с (IX+d)/(IY+d)
+    /// читает знаковый байт d сразу после опкода, вычисляет адрес и WZ.
+    fn operand_ctx<B: Bus + ?Sized>(
+        &mut self,
+        bus: &mut B,
+        index: Option<ix::Index>,
+        uses_mem: bool,
+    ) -> OpCtx {
+        match (index, uses_mem) {
+            (Some(ix), true) => {
+                let d = self.read_mem(bus, self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                let addr = ix.pair(self).wrapping_add(d as i8 as i16 as u16);
+                self.wz = addr;
+                OpCtx { index: Some(ix), mem: Some(addr) }
+            }
+            _ => OpCtx { index, mem: None },
+        }
+    }
+
     fn read_imm16<B: Bus + ?Sized>(&mut self, bus: &mut B) -> u16 {
         let lo = self.read_mem(bus, self.pc);
         self.pc = self.pc.wrapping_add(1);
@@ -477,16 +605,63 @@ impl Cpu {
         u16::from_le_bytes([lo, hi])
     }
 
+    /// Чтение 16-битной пары rr: BC/DE/HL(IX/IY)/SP.
+    fn read_pair(&self, idx: u8, index: Option<ix::Index>) -> u16 {
+        match idx {
+            0 => u16::from_be_bytes([self.b, self.c]),
+            1 => u16::from_be_bytes([self.d, self.e]),
+            2 => match index {
+                Some(ix) => ix.pair(self),
+                None => u16::from_be_bytes([self.h, self.l]),
+            },
+            _ => self.sp,
+        }
+    }
+
+    /// Запись 16-битной пары rr: BC/DE/HL(IX/IY)/SP.
+    fn write_pair(&mut self, idx: u8, val: u16, index: Option<ix::Index>) {
+        let [hi, lo] = val.to_be_bytes();
+        match idx {
+            0 => { self.b = hi; self.c = lo; }
+            1 => { self.d = hi; self.e = lo; }
+            2 => match index {
+                Some(ix) => ix.set_pair(self, val),
+                None => { self.h = hi; self.l = lo; }
+            },
+            _ => self.sp = val,
+        }
+    }
+
     fn get_reg<B: Bus + ?Sized>(&mut self, bus: &mut B, idx: u8) -> u8 {
+        self.get_reg_ctx(bus, idx, OpCtx { index: None, mem: None })
+    }
+
+    fn set_reg<B: Bus + ?Sized>(&mut self, bus: &mut B, idx: u8, val: u8) {
+        self.set_reg_ctx(bus, idx, val, OpCtx { index: None, mem: None });
+    }
+
+    /// Чтение 8-битного операнда r с учётом индексного контекста:
+    /// без обращения к памяти H/L — это IXH/IXL (IYH/IYL), а в форме
+    /// с (IX+d)/(IY+d) H/L остаются обычными H/L.
+    fn get_reg_ctx<B: Bus + ?Sized>(&mut self, bus: &mut B, idx: u8, ctx: OpCtx) -> u8 {
         match idx {
             0 => self.b,
             1 => self.c,
             2 => self.d,
             3 => self.e,
-            4 => self.h,
-            5 => self.l,
+            4 => match (ctx.index, ctx.mem) {
+                (Some(ix), None) => ix.high(self),
+                _ => self.h,
+            },
+            5 => match (ctx.index, ctx.mem) {
+                (Some(ix), None) => ix.low(self),
+                _ => self.l,
+            },
             6 => {
-                let addr = u16::from_be_bytes([self.h, self.l]);
+                let addr = match ctx.mem {
+                    Some(addr) => addr,
+                    None => u16::from_be_bytes([self.h, self.l]),
+                };
                 self.read_mem(bus, addr)
             }
             7 => self.a,
@@ -494,16 +669,25 @@ impl Cpu {
         }
     }
 
-    fn set_reg<B: Bus + ?Sized>(&mut self, bus: &mut B, idx: u8, val: u8) {
+    fn set_reg_ctx<B: Bus + ?Sized>(&mut self, bus: &mut B, idx: u8, val: u8, ctx: OpCtx) {
         match idx {
             0 => self.b = val,
             1 => self.c = val,
             2 => self.d = val,
             3 => self.e = val,
-            4 => self.h = val,
-            5 => self.l = val,
+            4 => match (ctx.index, ctx.mem) {
+                (Some(ix), None) => ix.set_high(self, val),
+                _ => self.h = val,
+            },
+            5 => match (ctx.index, ctx.mem) {
+                (Some(ix), None) => ix.set_low(self, val),
+                _ => self.l = val,
+            },
             6 => {
-                let addr = u16::from_be_bytes([self.h, self.l]);
+                let addr = match ctx.mem {
+                    Some(addr) => addr,
+                    None => u16::from_be_bytes([self.h, self.l]),
+                };
                 self.write_mem(bus, addr, val);
             }
             7 => self.a = val,
