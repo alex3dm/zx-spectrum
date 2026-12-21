@@ -49,10 +49,210 @@ impl Cpu {
         self.nmi_pending = true;
     }
 
-    fn execute(&mut self, op: u8, _bus: &mut impl Bus) {
+    fn execute(&mut self, op: u8, bus: &mut impl Bus) {
         match op {
             0x00 => {}
+
+            // LD r,r' (0x76 = HALT исключён и реализуется в задаче 9)
+            0x40..=0x7F if op != 0x76 => {
+                let dst = (op >> 3) & 7;
+                let src = op & 7;
+                let val = self.get_reg(bus, src);
+                self.set_reg(bus, dst, val);
+            }
+
+            // LD r,n
+            0x06 | 0x0E | 0x16 | 0x1E | 0x26 | 0x2E | 0x3E => {
+                let val = self.read_mem(bus, self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                self.set_reg(bus, (op >> 3) & 7, val);
+            }
+            // LD (HL),n
+            0x36 => {
+                let val = self.read_mem(bus, self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                self.set_reg(bus, 6, val);
+            }
+
+            // LD A,(BC) / LD A,(DE)
+            0x0A => {
+                let addr = u16::from_be_bytes([self.b, self.c]);
+                self.a = self.read_mem(bus, addr);
+                self.wz = addr.wrapping_add(1);
+            }
+            0x1A => {
+                let addr = u16::from_be_bytes([self.d, self.e]);
+                self.a = self.read_mem(bus, addr);
+                self.wz = addr.wrapping_add(1);
+            }
+            // LD (BC),A / LD (DE),A
+            0x02 => {
+                let addr = u16::from_be_bytes([self.b, self.c]);
+                self.write_mem(bus, addr, self.a);
+                self.wz = (u16::from(self.a) << 8) | (addr.wrapping_add(1) & 0xFF);
+            }
+            0x12 => {
+                let addr = u16::from_be_bytes([self.d, self.e]);
+                self.write_mem(bus, addr, self.a);
+                self.wz = (u16::from(self.a) << 8) | (addr.wrapping_add(1) & 0xFF);
+            }
+
+            // LD A,(nn) / LD (nn),A
+            0x3A => {
+                let addr = self.read_imm16(bus);
+                self.a = self.read_mem(bus, addr);
+                self.wz = addr.wrapping_add(1);
+            }
+            0x32 => {
+                let addr = self.read_imm16(bus);
+                self.write_mem(bus, addr, self.a);
+                self.wz = (u16::from(self.a) << 8) | (addr.wrapping_add(1) & 0xFF);
+            }
+
+            // LD dd,nn
+            0x01 | 0x11 | 0x21 | 0x31 => {
+                let val = self.read_imm16(bus);
+                let [hi, lo] = val.to_be_bytes();
+                match op {
+                    0x01 => { self.b = hi; self.c = lo; }
+                    0x11 => { self.d = hi; self.e = lo; }
+                    0x21 => { self.h = hi; self.l = lo; }
+                    _ => self.sp = val,
+                }
+            }
+            // LD (nn),HL / LD HL,(nn)
+            0x22 => {
+                let addr = self.read_imm16(bus);
+                self.write_mem(bus, addr, self.l);
+                self.write_mem(bus, addr.wrapping_add(1), self.h);
+                self.wz = addr.wrapping_add(1);
+            }
+            0x2A => {
+                let addr = self.read_imm16(bus);
+                self.l = self.read_mem(bus, addr);
+                self.h = self.read_mem(bus, addr.wrapping_add(1));
+                self.wz = addr.wrapping_add(1);
+            }
+            // LD SP,HL
+            0xF9 => {
+                self.sp = u16::from_be_bytes([self.h, self.l]);
+                self.internal(2);
+            }
+
+            // PUSH BC/DE/HL/AF
+            0xC5 | 0xD5 | 0xE5 | 0xF5 => {
+                let val = match op {
+                    0xC5 => u16::from_be_bytes([self.b, self.c]),
+                    0xD5 => u16::from_be_bytes([self.d, self.e]),
+                    0xE5 => u16::from_be_bytes([self.h, self.l]),
+                    _ => u16::from_be_bytes([self.a, self.f]),
+                };
+                self.push16(bus, val);
+            }
+            // POP BC/DE/HL/AF
+            0xC1 | 0xD1 | 0xE1 | 0xF1 => {
+                let val = self.pop16(bus);
+                let [hi, lo] = val.to_be_bytes();
+                match op {
+                    0xC1 => { self.b = hi; self.c = lo; }
+                    0xD1 => { self.d = hi; self.e = lo; }
+                    0xE1 => { self.h = hi; self.l = lo; }
+                    _ => { self.a = hi; self.f = lo; }
+                }
+            }
+
+            // EX DE,HL
+            0xEB => {
+                std::mem::swap(&mut self.d, &mut self.h);
+                std::mem::swap(&mut self.e, &mut self.l);
+            }
+            // EX AF,AF'
+            0x08 => {
+                std::mem::swap(&mut self.a, &mut self.a_alt);
+                std::mem::swap(&mut self.f, &mut self.f_alt);
+            }
+            // EXX
+            0xD9 => {
+                std::mem::swap(&mut self.b, &mut self.b_alt);
+                std::mem::swap(&mut self.c, &mut self.c_alt);
+                std::mem::swap(&mut self.d, &mut self.d_alt);
+                std::mem::swap(&mut self.e, &mut self.e_alt);
+                std::mem::swap(&mut self.h, &mut self.h_alt);
+                std::mem::swap(&mut self.l, &mut self.l_alt);
+            }
+            // EX (SP),HL
+            0xE3 => {
+                let sp = self.sp;
+                let lo = self.read_mem(bus, sp);
+                let hi = self.read_mem(bus, sp.wrapping_add(1));
+                self.internal(1);
+                self.write_mem(bus, sp.wrapping_add(1), self.h);
+                self.write_mem(bus, sp, self.l);
+                self.h = hi;
+                self.l = lo;
+                self.internal(2);
+                self.wz = sp;
+            }
+
             _ => unimplemented!("opcode {op:#04x}"),
+        }
+    }
+
+    fn read_imm16(&mut self, bus: &mut impl Bus) -> u16 {
+        let lo = self.read_mem(bus, self.pc);
+        self.pc = self.pc.wrapping_add(1);
+        let hi = self.read_mem(bus, self.pc);
+        self.pc = self.pc.wrapping_add(1);
+        u16::from_le_bytes([lo, hi])
+    }
+
+    fn push16(&mut self, bus: &mut impl Bus, val: u16) {
+        self.internal(1);
+        let sp = self.sp;
+        self.write_mem(bus, sp.wrapping_sub(1), (val >> 8) as u8);
+        self.write_mem(bus, sp.wrapping_sub(2), val as u8);
+        self.sp = sp.wrapping_sub(2);
+    }
+
+    fn pop16(&mut self, bus: &mut impl Bus) -> u16 {
+        let sp = self.sp;
+        let lo = self.read_mem(bus, sp);
+        let hi = self.read_mem(bus, sp.wrapping_add(1));
+        self.sp = sp.wrapping_add(2);
+        u16::from_le_bytes([lo, hi])
+    }
+
+    fn get_reg(&mut self, bus: &mut impl Bus, idx: u8) -> u8 {
+        match idx {
+            0 => self.b,
+            1 => self.c,
+            2 => self.d,
+            3 => self.e,
+            4 => self.h,
+            5 => self.l,
+            6 => {
+                let addr = u16::from_be_bytes([self.h, self.l]);
+                self.read_mem(bus, addr)
+            }
+            7 => self.a,
+            _ => unreachable!(),
+        }
+    }
+
+    fn set_reg(&mut self, bus: &mut impl Bus, idx: u8, val: u8) {
+        match idx {
+            0 => self.b = val,
+            1 => self.c = val,
+            2 => self.d = val,
+            3 => self.e = val,
+            4 => self.h = val,
+            5 => self.l = val,
+            6 => {
+                let addr = u16::from_be_bytes([self.h, self.l]);
+                self.write_mem(bus, addr, val);
+            }
+            7 => self.a = val,
+            _ => unreachable!(),
         }
     }
 
@@ -64,14 +264,12 @@ impl Cpu {
         op
     }
 
-    #[allow(dead_code)]
     fn read_mem(&mut self, bus: &mut impl Bus, addr: u16) -> u8 {
         let (val, wait) = bus.read_mem(self.tstates, addr);
         self.tstates += 3 + u64::from(wait);
         val
     }
 
-    #[allow(dead_code)]
     fn write_mem(&mut self, bus: &mut impl Bus, addr: u16, val: u8) {
         let wait = bus.write_mem(self.tstates, addr, val);
         self.tstates += 3 + u64::from(wait);
@@ -90,7 +288,6 @@ impl Cpu {
         self.tstates += 4 + u64::from(wait);
     }
 
-    #[allow(dead_code)]
     fn internal(&mut self, n: u64) {
         self.tstates += n;
     }
