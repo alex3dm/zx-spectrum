@@ -2,6 +2,7 @@
 #[cfg(test)] mod tests;
 mod alu;
 mod cb;
+mod ed;
 
 use crate::bus::Bus;
 
@@ -41,7 +42,7 @@ impl Cpu {
         }
     }
 
-    pub fn step(&mut self, bus: &mut impl Bus) {
+    pub fn step<B: Bus + ?Sized>(&mut self, bus: &mut B) {
         let op = self.fetch_opcode(bus);
         self.execute(op, bus);
     }
@@ -50,7 +51,7 @@ impl Cpu {
         self.nmi_pending = true;
     }
 
-    fn execute(&mut self, op: u8, bus: &mut impl Bus) {
+    fn execute<B: Bus + ?Sized>(&mut self, op: u8, bus: &mut B) {
         // Q предыдущей инструкции нужен SCF/CCF; для текущей инструкции q
         // сбрасывается и выставляется только операциями, меняющими F.
         let prev_q = self.q;
@@ -61,6 +62,26 @@ impl Cpu {
             0xCB => {
                 let op = self.fetch_opcode(bus);
                 cb::exec_cb(self, bus, op);
+            }
+            // ED-префикс: второй байт — M1-цикл (R+1), исполнение в ed::exec_ed
+            0xED => {
+                let op = self.fetch_opcode(bus);
+                ed::exec_ed(self, bus, op);
+            }
+            // OUT (n),A / IN A,(n)
+            0xD3 => {
+                let n = self.read_mem(bus, self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                let port = (u16::from(self.a) << 8) | u16::from(n);
+                self.io_write(bus, port, self.a);
+                self.wz = (u16::from(self.a) << 8) | u16::from(n.wrapping_add(1));
+            }
+            0xDB => {
+                let n = self.read_mem(bus, self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                let port = (u16::from(self.a) << 8) | u16::from(n);
+                self.a = self.io_read(bus, port);
+                self.wz = port.wrapping_add(1);
             }
 
             // LD r,r' (0x76 = HALT исключён и реализуется в задаче 9)
@@ -432,7 +453,7 @@ impl Cpu {
         self.q = true;
     }
 
-    fn read_imm16(&mut self, bus: &mut impl Bus) -> u16 {
+    fn read_imm16<B: Bus + ?Sized>(&mut self, bus: &mut B) -> u16 {
         let lo = self.read_mem(bus, self.pc);
         self.pc = self.pc.wrapping_add(1);
         let hi = self.read_mem(bus, self.pc);
@@ -440,7 +461,7 @@ impl Cpu {
         u16::from_le_bytes([lo, hi])
     }
 
-    fn push16(&mut self, bus: &mut impl Bus, val: u16) {
+    fn push16<B: Bus + ?Sized>(&mut self, bus: &mut B, val: u16) {
         self.internal(1);
         let sp = self.sp;
         self.write_mem(bus, sp.wrapping_sub(1), (val >> 8) as u8);
@@ -448,7 +469,7 @@ impl Cpu {
         self.sp = sp.wrapping_sub(2);
     }
 
-    fn pop16(&mut self, bus: &mut impl Bus) -> u16 {
+    fn pop16<B: Bus + ?Sized>(&mut self, bus: &mut B) -> u16 {
         let sp = self.sp;
         let lo = self.read_mem(bus, sp);
         let hi = self.read_mem(bus, sp.wrapping_add(1));
@@ -490,7 +511,7 @@ impl Cpu {
         }
     }
 
-    fn fetch_opcode(&mut self, bus: &mut impl Bus) -> u8 {
+    fn fetch_opcode<B: Bus + ?Sized>(&mut self, bus: &mut B) -> u8 {
         let (op, wait) = bus.read_opcode(self.tstates, self.pc);
         self.r = (self.r & 0x80) | (self.r.wrapping_add(1) & 0x7F);
         self.pc = self.pc.wrapping_add(1);
@@ -509,15 +530,13 @@ impl Cpu {
         self.tstates += 3 + u64::from(wait);
     }
 
-    #[allow(dead_code)]
-    fn io_read(&mut self, bus: &mut impl Bus, port: u16) -> u8 {
+    fn io_read<B: Bus + ?Sized>(&mut self, bus: &mut B, port: u16) -> u8 {
         let (val, wait) = bus.io_read(self.tstates, port);
         self.tstates += 4 + u64::from(wait);
         val
     }
 
-    #[allow(dead_code)]
-    fn io_write(&mut self, bus: &mut impl Bus, port: u16, val: u8) {
+    fn io_write<B: Bus + ?Sized>(&mut self, bus: &mut B, port: u16, val: u8) {
         let wait = bus.io_write(self.tstates, port, val);
         self.tstates += 4 + u64::from(wait);
     }
