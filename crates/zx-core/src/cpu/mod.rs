@@ -292,8 +292,102 @@ impl Cpu {
                 self.q = true;
             }
 
+            // JP nn / JP cc,nn
+            0xC3 => {
+                let nn = self.read_imm16(bus);
+                self.wz = nn;
+                self.pc = nn;
+            }
+            0xC2 | 0xCA | 0xD2 | 0xDA | 0xE2 | 0xEA | 0xF2 | 0xFA => {
+                let nn = self.read_imm16(bus);
+                self.wz = nn;
+                if self.cond((op >> 3) & 7) {
+                    self.pc = nn;
+                }
+            }
+            // JP (HL)
+            0xE9 => {
+                self.pc = u16::from_be_bytes([self.h, self.l]);
+            }
+            // JR e
+            0x18 => {
+                let e = self.read_mem(bus, self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                self.internal(5);
+                self.pc = self.pc.wrapping_add(e as i8 as u16);
+                self.wz = self.pc;
+            }
+            // JR cc,e
+            0x20 | 0x28 | 0x30 | 0x38 => {
+                let e = self.read_mem(bus, self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                if self.cond((op >> 3) & 3) {
+                    self.internal(5);
+                    self.pc = self.pc.wrapping_add(e as i8 as u16);
+                    self.wz = self.pc;
+                }
+            }
+            // DJNZ e
+            0x10 => {
+                let e = self.read_mem(bus, self.pc);
+                self.pc = self.pc.wrapping_add(1);
+                self.b = self.b.wrapping_sub(1);
+                if self.b != 0 {
+                    self.internal(6);
+                    self.pc = self.pc.wrapping_add(e as i8 as u16);
+                    self.wz = self.pc;
+                } else {
+                    self.internal(1);
+                }
+            }
+            // CALL nn
+            0xCD => {
+                let nn = self.read_imm16(bus);
+                self.wz = nn;
+                self.push16(bus, self.pc);
+                self.pc = nn;
+            }
+            // CALL cc,nn
+            0xC4 | 0xCC | 0xD4 | 0xDC | 0xE4 | 0xEC | 0xF4 | 0xFC => {
+                let nn = self.read_imm16(bus);
+                self.wz = nn;
+                if self.cond((op >> 3) & 7) {
+                    self.push16(bus, self.pc);
+                    self.pc = nn;
+                }
+            }
+            // RET
+            0xC9 => {
+                self.pc = self.pop16(bus);
+                self.wz = self.pc;
+            }
+            // RET cc
+            0xC0 | 0xC8 | 0xD0 | 0xD8 | 0xE0 | 0xE8 | 0xF0 | 0xF8 => {
+                self.internal(1);
+                if self.cond((op >> 3) & 7) {
+                    self.pc = self.pop16(bus);
+                    self.wz = self.pc;
+                }
+            }
+            // RST p
+            0xC7 | 0xCF | 0xD7 | 0xDF | 0xE7 | 0xEF | 0xF7 | 0xFF => {
+                self.push16(bus, self.pc);
+                self.pc = u16::from(op & 0x38);
+                self.wz = self.pc;
+            }
+
             _ => unimplemented!("opcode {op:#04x}"),
         }
+    }
+
+    fn cond(&self, cc: u8) -> bool {
+        let flag = match cc >> 1 {
+            0 => FLAG_Z,
+            1 => FLAG_C,
+            2 => FLAG_PV,
+            _ => FLAG_S,
+        };
+        (self.f & flag != 0) == (cc & 1 != 0)
     }
 
     fn alu_op(&mut self, which: u8, operand: u8) {
