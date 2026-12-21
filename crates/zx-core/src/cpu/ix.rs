@@ -1,4 +1,4 @@
-use super::{alu, Cpu, FLAG_C};
+use super::{Cpu, FLAG_C, alu};
 use crate::bus::Bus;
 
 /// Индексный регистр, выбранный последним префиксом DD/FD.
@@ -58,9 +58,7 @@ pub(super) fn exec_ddcb<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, index: Inde
     cpu.pc = cpu.pc.wrapping_add(1);
     let sub = cpu.read_mem(bus, cpu.pc);
     cpu.pc = cpu.pc.wrapping_add(1);
-    let addr = index
-        .pair(cpu)
-        .wrapping_add(d as i8 as i16 as u16);
+    let addr = index.pair(cpu).wrapping_add(d as i8 as i16 as u16);
     cpu.wz = addr;
     cpu.internal(2);
     let value = cpu.read_mem(bus, addr);
@@ -102,7 +100,11 @@ pub(super) fn exec_ddcb<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, index: Inde
         // результат дополнительно пишется в регистр z (кроме z=6).
         2 | 3 => {
             let mask = 1u8 << y;
-            let res = if group == 2 { value & !mask } else { value | mask };
+            let res = if group == 2 {
+                value & !mask
+            } else {
+                value | mask
+            };
             cpu.write_mem(bus, addr, res);
             if z != 6 {
                 cpu.set_reg(bus, z, res);

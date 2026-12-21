@@ -1,22 +1,49 @@
-#[cfg(test)] pub mod test_support;
-#[cfg(test)] mod tests;
 mod alu;
 mod cb;
 mod ed;
 mod ix;
+#[cfg(test)]
+pub mod test_support;
+#[cfg(test)]
+mod tests;
 
 use crate::bus::Bus;
 
-pub const FLAG_C: u8 = 0x01; pub const FLAG_N: u8 = 0x02; pub const FLAG_PV: u8 = 0x04;
-pub const FLAG_X: u8 = 0x08; pub const FLAG_H: u8 = 0x10; pub const FLAG_Y: u8 = 0x20;
-pub const FLAG_Z: u8 = 0x40; pub const FLAG_S: u8 = 0x80;
+pub const FLAG_C: u8 = 0x01;
+pub const FLAG_N: u8 = 0x02;
+pub const FLAG_PV: u8 = 0x04;
+pub const FLAG_X: u8 = 0x08;
+pub const FLAG_H: u8 = 0x10;
+pub const FLAG_Y: u8 = 0x20;
+pub const FLAG_Z: u8 = 0x40;
+pub const FLAG_S: u8 = 0x80;
 
 pub struct Cpu {
-    pub a: u8, pub f: u8, pub b: u8, pub c: u8, pub d: u8, pub e: u8, pub h: u8, pub l: u8,
-    pub a_alt: u8, pub f_alt: u8, pub b_alt: u8, pub c_alt: u8, pub d_alt: u8, pub e_alt: u8, pub h_alt: u8, pub l_alt: u8,
-    pub ix: u16, pub iy: u16, pub sp: u16, pub pc: u16,
-    pub i: u8, pub r: u8,
-    pub iff1: bool, pub iff2: bool, pub im: u8,
+    pub a: u8,
+    pub f: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+    pub e: u8,
+    pub h: u8,
+    pub l: u8,
+    pub a_alt: u8,
+    pub f_alt: u8,
+    pub b_alt: u8,
+    pub c_alt: u8,
+    pub d_alt: u8,
+    pub e_alt: u8,
+    pub h_alt: u8,
+    pub l_alt: u8,
+    pub ix: u16,
+    pub iy: u16,
+    pub sp: u16,
+    pub pc: u16,
+    pub i: u8,
+    pub r: u8,
+    pub iff1: bool,
+    pub iff2: bool,
+    pub im: u8,
     pub wz: u16,
     pub halted: bool,
     pub ei_delay: bool,
@@ -38,11 +65,31 @@ struct OpCtx {
 impl Cpu {
     pub fn new() -> Self {
         Self {
-            a: 0, f: 0, b: 0, c: 0, d: 0, e: 0, h: 0, l: 0,
-            a_alt: 0, f_alt: 0, b_alt: 0, c_alt: 0, d_alt: 0, e_alt: 0, h_alt: 0, l_alt: 0,
-            ix: 0, iy: 0, sp: 0xFFFF, pc: 0,
-            i: 0, r: 0,
-            iff1: false, iff2: false, im: 0,
+            a: 0,
+            f: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            e: 0,
+            h: 0,
+            l: 0,
+            a_alt: 0,
+            f_alt: 0,
+            b_alt: 0,
+            c_alt: 0,
+            d_alt: 0,
+            e_alt: 0,
+            h_alt: 0,
+            l_alt: 0,
+            ix: 0,
+            iy: 0,
+            sp: 0xFFFF,
+            pc: 0,
+            i: 0,
+            r: 0,
+            iff1: false,
+            iff2: false,
+            im: 0,
             wz: 0,
             halted: false,
             ei_delay: false,
@@ -149,7 +196,11 @@ impl Cpu {
             // последний из цепочки DD/FD. ED после них игнорирует префикс
             // по смыслу, CB после них — всегда DDCB/FDCB.
             0xDD | 0xFD => {
-                let mut index = if op == 0xDD { ix::Index::Ix } else { ix::Index::Iy };
+                let mut index = if op == 0xDD {
+                    ix::Index::Ix
+                } else {
+                    ix::Index::Iy
+                };
                 loop {
                     let next = self.fetch_opcode(bus);
                     match next {
@@ -431,8 +482,12 @@ impl Cpu {
                 self.set_reg_ctx(bus, idx, res, ctx);
                 self.f = (self.f & FLAG_C) | flags;
                 self.q = true;
-                if idx == 6 { self.internal(1); }
-                if ctx.mem.is_some() { self.internal(5); }
+                if idx == 6 {
+                    self.internal(1);
+                }
+                if ctx.mem.is_some() {
+                    self.internal(5);
+                }
             }
             // DEC r / DEC (HL) / DEC (IX+d)
             op if op & 0xC7 == 0x05 => {
@@ -443,8 +498,12 @@ impl Cpu {
                 self.set_reg_ctx(bus, idx, res, ctx);
                 self.f = (self.f & FLAG_C) | flags;
                 self.q = true;
-                if idx == 6 { self.internal(1); }
-                if ctx.mem.is_some() { self.internal(5); }
+                if idx == 6 {
+                    self.internal(1);
+                }
+                if ctx.mem.is_some() {
+                    self.internal(5);
+                }
             }
 
             // RLCA / RRCA / RLA / RRA
@@ -483,7 +542,9 @@ impl Cpu {
             0x2F => {
                 self.a = !self.a;
                 self.f = (self.f & (FLAG_S | FLAG_Z | FLAG_PV | FLAG_C))
-                    | FLAG_H | FLAG_N | (self.a & (FLAG_X | FLAG_Y));
+                    | FLAG_H
+                    | FLAG_N
+                    | (self.a & (FLAG_X | FLAG_Y));
                 self.q = true;
             }
             // SCF
@@ -627,17 +688,35 @@ impl Cpu {
         let old_a = self.a;
         let n = self.f & FLAG_N != 0;
         let mut correction = 0u8;
-        if self.f & FLAG_H != 0 || (old_a & 0x0F) > 9 { correction |= 0x06; }
+        if self.f & FLAG_H != 0 || (old_a & 0x0F) > 9 {
+            correction |= 0x06;
+        }
         let high = self.f & FLAG_C != 0 || old_a > 0x99;
-        if high { correction |= 0x60; }
-        let res = if n { old_a.wrapping_sub(correction) } else { old_a.wrapping_add(correction) };
+        if high {
+            correction |= 0x60;
+        }
+        let res = if n {
+            old_a.wrapping_sub(correction)
+        } else {
+            old_a.wrapping_add(correction)
+        };
         let mut f = self.f & FLAG_N;
-        if res & FLAG_S != 0 { f |= FLAG_S; }
-        if res == 0 { f |= FLAG_Z; }
+        if res & FLAG_S != 0 {
+            f |= FLAG_S;
+        }
+        if res == 0 {
+            f |= FLAG_Z;
+        }
         f |= res & (FLAG_X | FLAG_Y);
-        if (old_a ^ res) & FLAG_H != 0 { f |= FLAG_H; }
-        if alu::parity(res) { f |= FLAG_PV; }
-        if high { f |= FLAG_C; }
+        if (old_a ^ res) & FLAG_H != 0 {
+            f |= FLAG_H;
+        }
+        if alu::parity(res) {
+            f |= FLAG_PV;
+        }
+        if high {
+            f |= FLAG_C;
+        }
         self.a = res;
         self.f = f;
         self.q = true;
@@ -657,7 +736,10 @@ impl Cpu {
                 self.pc = self.pc.wrapping_add(1);
                 let addr = ix.pair(self).wrapping_add(d as i8 as i16 as u16);
                 self.wz = addr;
-                OpCtx { index: Some(ix), mem: Some(addr) }
+                OpCtx {
+                    index: Some(ix),
+                    mem: Some(addr),
+                }
             }
             _ => OpCtx { index, mem: None },
         }
@@ -710,22 +792,46 @@ impl Cpu {
     fn write_pair(&mut self, idx: u8, val: u16, index: Option<ix::Index>) {
         let [hi, lo] = val.to_be_bytes();
         match idx {
-            0 => { self.b = hi; self.c = lo; }
-            1 => { self.d = hi; self.e = lo; }
+            0 => {
+                self.b = hi;
+                self.c = lo;
+            }
+            1 => {
+                self.d = hi;
+                self.e = lo;
+            }
             2 => match index {
                 Some(ix) => ix.set_pair(self, val),
-                None => { self.h = hi; self.l = lo; }
+                None => {
+                    self.h = hi;
+                    self.l = lo;
+                }
             },
             _ => self.sp = val,
         }
     }
 
     fn get_reg<B: Bus + ?Sized>(&mut self, bus: &mut B, idx: u8) -> u8 {
-        self.get_reg_ctx(bus, idx, OpCtx { index: None, mem: None })
+        self.get_reg_ctx(
+            bus,
+            idx,
+            OpCtx {
+                index: None,
+                mem: None,
+            },
+        )
     }
 
     fn set_reg<B: Bus + ?Sized>(&mut self, bus: &mut B, idx: u8, val: u8) {
-        self.set_reg_ctx(bus, idx, val, OpCtx { index: None, mem: None });
+        self.set_reg_ctx(
+            bus,
+            idx,
+            val,
+            OpCtx {
+                index: None,
+                mem: None,
+            },
+        );
     }
 
     /// Чтение 8-битного операнда r с учётом индексного контекста:
@@ -820,5 +926,11 @@ impl Cpu {
 
     fn internal(&mut self, n: u64) {
         self.tstates += n;
+    }
+}
+
+impl Default for Cpu {
+    fn default() -> Self {
+        Self::new()
     }
 }

@@ -1,4 +1,4 @@
-use super::{alu, Cpu, FLAG_C, FLAG_H, FLAG_N, FLAG_PV, FLAG_S, FLAG_X, FLAG_Y, FLAG_Z};
+use super::{Cpu, FLAG_C, FLAG_H, FLAG_N, FLAG_PV, FLAG_S, FLAG_X, FLAG_Y, FLAG_Z, alu};
 use crate::bus::Bus;
 
 /// Исполняет ED-инструкцию по уже выбранному второму байту `op`.
@@ -78,8 +78,12 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             let val = if op == 0x57 { cpu.i } else { cpu.r };
             cpu.a = val;
             let mut f = (cpu.f & FLAG_C) | (val & (FLAG_S | FLAG_X | FLAG_Y));
-            if val == 0 { f |= FLAG_Z; }
-            if cpu.iff2 { f |= FLAG_PV; }
+            if val == 0 {
+                f |= FLAG_Z;
+            }
+            if cpu.iff2 {
+                f |= FLAG_PV;
+            }
             cpu.f = f;
             cpu.q = true;
             cpu.internal(1);
@@ -99,8 +103,12 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             cpu.a = new_a;
             cpu.write_mem(bus, addr, new_m);
             let mut f = (cpu.f & FLAG_C) | (new_a & (FLAG_S | FLAG_X | FLAG_Y));
-            if new_a == 0 { f |= FLAG_Z; }
-            if alu::parity(new_a) { f |= FLAG_PV; }
+            if new_a == 0 {
+                f |= FLAG_Z;
+            }
+            if alu::parity(new_a) {
+                f |= FLAG_PV;
+            }
             cpu.f = f;
             cpu.q = true;
             cpu.wz = addr.wrapping_add(1);
@@ -130,14 +138,22 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             let delta = if dec { u16::MAX } else { 1 };
             let [h, l] = hl.wrapping_add(delta).to_be_bytes();
             let [d, e] = de.wrapping_add(delta).to_be_bytes();
-            cpu.h = h; cpu.l = l; cpu.d = d; cpu.e = e;
+            cpu.h = h;
+            cpu.l = l;
+            cpu.d = d;
+            cpu.e = e;
             let bc_after = u16::from_be_bytes([cpu.b, cpu.c]).wrapping_sub(1);
             let [b, c] = bc_after.to_be_bytes();
-            cpu.b = b; cpu.c = c;
+            cpu.b = b;
+            cpu.c = c;
             let sum = cpu.a.wrapping_add(byte);
             let mut f = (cpu.f & (FLAG_S | FLAG_Z | FLAG_C)) | (sum & FLAG_X);
-            if sum & 0x02 != 0 { f |= FLAG_Y; }
-            if bc_after != 0 { f |= FLAG_PV; }
+            if sum & 0x02 != 0 {
+                f |= FLAG_Y;
+            }
+            if bc_after != 0 {
+                f |= FLAG_PV;
+            }
             cpu.f = f;
             cpu.q = true;
             if block_repeat(cpu, repeat && bc_after != 0) {
@@ -154,17 +170,25 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             cpu.internal(5);
             let bc_after = u16::from_be_bytes([cpu.b, cpu.c]).wrapping_sub(1);
             let [b, c] = bc_after.to_be_bytes();
-            cpu.b = b; cpu.c = c;
+            cpu.b = b;
+            cpu.c = c;
             let delta = if dec { u16::MAX } else { 1 };
             let [h, l] = hl.wrapping_add(delta).to_be_bytes();
-            cpu.h = h; cpu.l = l;
+            cpu.h = h;
+            cpu.l = l;
             let (_, sub_f) = alu::sub8(cpu.a, byte, false);
             let mut f = (sub_f & (FLAG_S | FLAG_Z | FLAG_H | FLAG_N)) | (cpu.f & FLAG_C);
-            if bc_after != 0 { f |= FLAG_PV; }
+            if bc_after != 0 {
+                f |= FLAG_PV;
+            }
             let mut xy = cpu.a.wrapping_sub(byte);
-            if sub_f & FLAG_H != 0 { xy = xy.wrapping_sub(1); }
+            if sub_f & FLAG_H != 0 {
+                xy = xy.wrapping_sub(1);
+            }
             f |= xy & FLAG_X;
-            if xy & 0x02 != 0 { f |= FLAG_Y; }
+            if xy & 0x02 != 0 {
+                f |= FLAG_Y;
+            }
             cpu.f = f;
             cpu.q = true;
             if block_repeat(cpu, repeat && bc_after != 0 && cpu.a != byte) {
@@ -187,7 +211,8 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             cpu.b = new_b;
             let delta = if dec { u16::MAX } else { 1 };
             let [h, l] = hl.wrapping_add(delta).to_be_bytes();
-            cpu.h = h; cpu.l = l;
+            cpu.h = h;
+            cpu.l = l;
             cpu.f = io_block_flags(cpu.c, val, new_b, !dec);
             cpu.q = true;
             if block_repeat(cpu, repeat && new_b != 0) {
@@ -210,7 +235,8 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             cpu.b = new_b;
             let delta = if dec { u16::MAX } else { 1 };
             let [h, l] = hl.wrapping_add(delta).to_be_bytes();
-            cpu.h = h; cpu.l = l;
+            cpu.h = h;
+            cpu.l = l;
             cpu.f = io_block_flags(cpu.c, val, new_b, !dec);
             cpu.q = true;
             let bc_after = u16::from_be_bytes([new_b, cpu.c]);
@@ -238,9 +264,18 @@ fn get_pair(cpu: &Cpu, idx: u8) -> u16 {
 fn set_pair(cpu: &mut Cpu, idx: u8, val: u16) {
     let [hi, lo] = val.to_be_bytes();
     match idx {
-        0 => { cpu.b = hi; cpu.c = lo; }
-        1 => { cpu.d = hi; cpu.e = lo; }
-        2 => { cpu.h = hi; cpu.l = lo; }
+        0 => {
+            cpu.b = hi;
+            cpu.c = lo;
+        }
+        1 => {
+            cpu.d = hi;
+            cpu.e = lo;
+        }
+        2 => {
+            cpu.h = hi;
+            cpu.l = lo;
+        }
         _ => cpu.sp = val,
     }
 }
@@ -255,17 +290,33 @@ fn adc_sbc16(a: u16, b: u16, carry: bool, sub: bool) -> (u16, u8) {
         a.wrapping_add(b).wrapping_add(cin)
     };
     let mut f = ((res >> 8) as u8) & (FLAG_X | FLAG_Y);
-    if res & 0x8000 != 0 { f |= FLAG_S; }
-    if res == 0 { f |= FLAG_Z; }
+    if res & 0x8000 != 0 {
+        f |= FLAG_S;
+    }
+    if res == 0 {
+        f |= FLAG_Z;
+    }
     if sub {
         f |= FLAG_N;
-        if u32::from(a & 0x0FFF) < u32::from(b & 0x0FFF) + u32::from(cin) { f |= FLAG_H; }
-        if u32::from(a) < u32::from(b) + u32::from(cin) { f |= FLAG_C; }
-        if ((a ^ b) & (a ^ res) & 0x8000) != 0 { f |= FLAG_PV; }
+        if u32::from(a & 0x0FFF) < u32::from(b & 0x0FFF) + u32::from(cin) {
+            f |= FLAG_H;
+        }
+        if u32::from(a) < u32::from(b) + u32::from(cin) {
+            f |= FLAG_C;
+        }
+        if ((a ^ b) & (a ^ res) & 0x8000) != 0 {
+            f |= FLAG_PV;
+        }
     } else {
-        if u32::from(a & 0x0FFF) + u32::from(b & 0x0FFF) + u32::from(cin) > 0x0FFF { f |= FLAG_H; }
-        if u32::from(a) + u32::from(b) + u32::from(cin) > 0xFFFF { f |= FLAG_C; }
-        if (!(a ^ b) & (a ^ res) & 0x8000) != 0 { f |= FLAG_PV; }
+        if u32::from(a & 0x0FFF) + u32::from(b & 0x0FFF) + u32::from(cin) > 0x0FFF {
+            f |= FLAG_H;
+        }
+        if u32::from(a) + u32::from(b) + u32::from(cin) > 0xFFFF {
+            f |= FLAG_C;
+        }
+        if (!(a ^ b) & (a ^ res) & 0x8000) != 0 {
+            f |= FLAG_PV;
+        }
     }
     (res, f)
 }
@@ -274,13 +325,25 @@ fn adc_sbc16(a: u16, b: u16, carry: bool, sub: bool) -> (u16, u8) {
 /// H=C — перенос от ((C+1) для inc или (C-1) для dec, 8 бит) + значение;
 /// P/V — формула Гимено (z80undoc3 §2.2.6) в свёрнутом виде: чётность ((sum & 7) ^ B').
 fn io_block_flags(c: u8, val: u8, new_b: u8, inc: bool) -> u8 {
-    let adj_c = if inc { c.wrapping_add(1) } else { c.wrapping_sub(1) };
+    let adj_c = if inc {
+        c.wrapping_add(1)
+    } else {
+        c.wrapping_sub(1)
+    };
     let sum = u16::from(adj_c) + u16::from(val);
     let mut f = new_b & (FLAG_S | FLAG_X | FLAG_Y);
-    if new_b == 0 { f |= FLAG_Z; }
-    if val & 0x80 != 0 { f |= FLAG_N; }
-    if sum > 0xFF { f |= FLAG_H | FLAG_C; }
-    if alu::parity(((sum & 0x07) as u8) ^ new_b) { f |= FLAG_PV; }
+    if new_b == 0 {
+        f |= FLAG_Z;
+    }
+    if val & 0x80 != 0 {
+        f |= FLAG_N;
+    }
+    if sum > 0xFF {
+        f |= FLAG_H | FLAG_C;
+    }
+    if alu::parity(((sum & 0x07) as u8) ^ new_b) {
+        f |= FLAG_PV;
+    }
     f
 }
 
@@ -297,7 +360,11 @@ fn block_repeat(cpu: &mut Cpu, again: bool) -> bool {
 /// Флаги IN r,(C)/IN (C): S,Z,Y,X,P от значения, H=0, N=0, C сохраняется.
 fn in_flags(val: u8, old_f: u8) -> u8 {
     let mut f = (old_f & FLAG_C) | (val & (FLAG_S | FLAG_X | FLAG_Y));
-    if val == 0 { f |= FLAG_Z; }
-    if alu::parity(val) { f |= FLAG_PV; }
+    if val == 0 {
+        f |= FLAG_Z;
+    }
+    if alu::parity(val) {
+        f |= FLAG_PV;
+    }
     f
 }

@@ -1,4 +1,4 @@
-use super::{alu, Cpu, FLAG_C};
+use super::{Cpu, FLAG_C, alu};
 use crate::bus::Bus;
 
 /// Исполняет CB-инструкцию по уже выбранному второму байту `op`.
@@ -43,7 +43,11 @@ pub(super) fn exec_cb<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
         _ => {
             let value = cpu.get_reg(bus, z);
             let mask = 1u8 << y;
-            let res = if group == 2 { value & !mask } else { value | mask };
+            let res = if group == 2 {
+                value & !mask
+            } else {
+                value | mask
+            };
             cpu.set_reg(bus, z, res);
             cpu.q = false;
             if z == 6 {
