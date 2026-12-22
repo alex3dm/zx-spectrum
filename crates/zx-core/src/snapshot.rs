@@ -9,6 +9,11 @@ const SNA_HEADER_LEN: usize = 27;
 const SNA_LEN: usize = SNA_HEADER_LEN + RAM_SIZE;
 const Z80_HEADER_LEN: usize = 30;
 const Z80_EXT_HEADER_LEN: usize = Z80_HEADER_LEN + 2;
+const Z80_PAGE_SIZE: usize = 0x4000;
+const Z80_RAW_PAGE_LEN: u16 = 0xFFFF;
+const Z80_V2_EXTENSION_LEN: u16 = 23;
+const Z80_V3_EXTENSION_LEN: u16 = 54;
+const Z80_V3_MGT_EXTENSION_LEN: u16 = 55;
 /// Режим железа SamRam в формате Z80 (для v1 — бит 4 flags).
 const HARDWARE_MODE_SAMRAM: u8 = 2;
 
@@ -232,41 +237,38 @@ fn parse_z80(data: &[u8]) -> Result<Snapshot, SnapshotError> {
             });
         }
         let extension_length = u16::from_le_bytes([data[Z80_HEADER_LEN], data[Z80_HEADER_LEN + 1]]);
-        return Err(SnapshotError::UnsupportedZ80Version { extension_length });
+        if !matches!(
+            extension_length,
+            Z80_V2_EXTENSION_LEN | Z80_V3_EXTENSION_LEN | Z80_V3_MGT_EXTENSION_LEN
+        ) {
+            return Err(SnapshotError::UnsupportedZ80Version { extension_length });
+        }
+        return parse_z80_v2_v3(data, extension_length);
     }
     parse_z80_v1(data)
 }
 
-fn parse_z80_v1(data: &[u8]) -> Result<Snapshot, SnapshotError> {
-    let hdr = &data[..Z80_HEADER_LEN];
-    let flags = if hdr[12] == 0xFF { 1 } else { hdr[12] };
-    if flags & 0x10 != 0 {
-        return Err(SnapshotError::UnsupportedHardware {
-            mode: HARDWARE_MODE_SAMRAM,
-        });
-    }
-    let im = hdr[29] & 0x03;
-    if im > 2 {
-        return Err(SnapshotError::UnsupportedInterruptMode { im });
-    }
-    let compressed = flags & 0x20 != 0;
-    let ram = if compressed {
-        decompress_v1(data)?
-    } else {
-        let needed = Z80_HEADER_LEN + RAM_SIZE;
-        if data.len() < needed {
-            return Err(SnapshotError::Truncated {
-                needed,
-                got: data.len(),
-            });
-        }
-        let mut ram = Box::new([0u8; RAM_SIZE]);
-        ram.copy_from_slice(&data[Z80_HEADER_LEN..needed]);
-        ram
-    };
+fn normalize_z80_flags(flags: u8) -> u8 {
+    if flags == 0xFF { 1 } else { flags }
+}
+
+fn z80_border_and_r(hdr: &[u8], flags: u8) -> (u8, u8) {
     let border = (flags >> 1) & 0x07;
     let r = (hdr[11] & 0x7F) | ((flags & 0x01) << 7);
-    let cpu = Cpu {
+    (border, r)
+}
+
+fn z80_interrupt_mode(hdr: &[u8]) -> Result<u8, SnapshotError> {
+    let im = hdr[29] & 0x03;
+    if im > 2 {
+        Err(SnapshotError::UnsupportedInterruptMode { im })
+    } else {
+        Ok(im)
+    }
+}
+
+fn z80_cpu(hdr: &[u8], pc: u16, im: u8, r: u8) -> Cpu {
+    Cpu {
         a: hdr[0],
         f: hdr[1],
         b: hdr[3],
@@ -286,7 +288,7 @@ fn parse_z80_v1(data: &[u8]) -> Result<Snapshot, SnapshotError> {
         ix: u16::from_le_bytes([hdr[25], hdr[26]]),
         iy: u16::from_le_bytes([hdr[23], hdr[24]]),
         sp: u16::from_le_bytes([hdr[8], hdr[9]]),
-        pc: u16::from_le_bytes([hdr[6], hdr[7]]),
+        pc,
         i: hdr[10],
         r,
         iff1: hdr[27] != 0,
@@ -298,8 +300,147 @@ fn parse_z80_v1(data: &[u8]) -> Result<Snapshot, SnapshotError> {
         nmi_pending: false,
         q: false,
         tstates: 0,
+    }
+}
+
+fn parse_z80_v1(data: &[u8]) -> Result<Snapshot, SnapshotError> {
+    let hdr = &data[..Z80_HEADER_LEN];
+    let flags = normalize_z80_flags(hdr[12]);
+    if flags & 0x10 != 0 {
+        return Err(SnapshotError::UnsupportedHardware {
+            mode: HARDWARE_MODE_SAMRAM,
+        });
+    }
+    let im = z80_interrupt_mode(hdr)?;
+    let compressed = flags & 0x20 != 0;
+    let ram = if compressed {
+        decompress_v1(data)?
+    } else {
+        let needed = Z80_HEADER_LEN + RAM_SIZE;
+        if data.len() < needed {
+            return Err(SnapshotError::Truncated {
+                needed,
+                got: data.len(),
+            });
+        }
+        let mut ram = Box::new([0u8; RAM_SIZE]);
+        ram.copy_from_slice(&data[Z80_HEADER_LEN..needed]);
+        ram
     };
+    let (border, r) = z80_border_and_r(hdr, flags);
+    let pc = u16::from_le_bytes([hdr[6], hdr[7]]);
+    let cpu = z80_cpu(hdr, pc, im, r);
     Ok(Snapshot { cpu, ram, border })
+}
+
+fn parse_z80_v2_v3(data: &[u8], extension_length: u16) -> Result<Snapshot, SnapshotError> {
+    let header_len = Z80_EXT_HEADER_LEN + usize::from(extension_length);
+    if data.len() < header_len {
+        return Err(SnapshotError::Truncated {
+            needed: header_len,
+            got: data.len(),
+        });
+    }
+    let hardware = data[34];
+    if hardware != 0 || data[37] & 0x80 != 0 {
+        return Err(SnapshotError::UnsupportedHardware { mode: hardware });
+    }
+    let hdr = &data[..Z80_HEADER_LEN];
+    let flags = normalize_z80_flags(hdr[12]);
+    let im = z80_interrupt_mode(hdr)?;
+    let (border, r) = z80_border_and_r(hdr, flags);
+    let pc = u16::from_le_bytes([data[32], data[33]]);
+    let ram = parse_z80_v2_pages(data, header_len)?;
+    Ok(Snapshot {
+        cpu: z80_cpu(hdr, pc, im, r),
+        ram,
+        border,
+    })
+}
+
+fn parse_z80_v2_pages(data: &[u8], mut pos: usize) -> Result<Box<[u8; RAM_SIZE]>, SnapshotError> {
+    let mut ram = Box::new([0u8; RAM_SIZE]);
+    let mut seen = [false; 3];
+    while pos < data.len() {
+        if data.len() - pos < 3 {
+            return Err(SnapshotError::Truncated {
+                needed: pos + 3,
+                got: data.len(),
+            });
+        }
+        let len = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        let page = data[pos + 2];
+        pos += 3;
+        let (slot, offset) = match page {
+            8 => (0, 0),
+            4 => (1, Z80_PAGE_SIZE),
+            5 => (2, 2 * Z80_PAGE_SIZE),
+            _ => return Err(SnapshotError::UnsupportedPage { page }),
+        };
+        if seen[slot] {
+            return Err(SnapshotError::DuplicatePage { page });
+        }
+        seen[slot] = true;
+        if len == Z80_RAW_PAGE_LEN {
+            let needed = pos + Z80_PAGE_SIZE;
+            if data.len() < needed {
+                return Err(SnapshotError::Truncated {
+                    needed,
+                    got: data.len(),
+                });
+            }
+            ram[offset..offset + Z80_PAGE_SIZE].copy_from_slice(&data[pos..needed]);
+            pos = needed;
+        } else {
+            let needed = pos + usize::from(len);
+            if data.len() < needed {
+                return Err(SnapshotError::Truncated {
+                    needed,
+                    got: data.len(),
+                });
+            }
+            let page_ram = decompress_page(&data[pos..needed], Z80_PAGE_SIZE)?;
+            ram[offset..offset + Z80_PAGE_SIZE].copy_from_slice(&page_ram);
+            pos = needed;
+        }
+    }
+    for (slot, page) in [8u8, 4, 5].into_iter().enumerate() {
+        if !seen[slot] {
+            return Err(SnapshotError::MissingPage { page });
+        }
+    }
+    Ok(ram)
+}
+
+/// Распаковывает сжатую страницу Z80 v2/v3 (RLE без завершающего маркера)
+/// ровно в `expected` байт.
+fn decompress_page(data: &[u8], expected: usize) -> Result<Vec<u8>, SnapshotError> {
+    let mut out = Vec::with_capacity(expected);
+    let mut pos = 0usize;
+    while pos < data.len() {
+        if data[pos] == 0xED && data.get(pos + 1) == Some(&0xED) {
+            if data.len() - pos < 4 {
+                return Err(SnapshotError::InvalidCompression);
+            }
+            let count = usize::from(data[pos + 2]);
+            let value = data[pos + 3];
+            if count == 0 || out.len() + count > expected {
+                return Err(SnapshotError::InvalidCompression);
+            }
+            out.resize(out.len() + count, value);
+            pos += 4;
+        } else {
+            if out.len() >= expected {
+                return Err(SnapshotError::InvalidCompression);
+            }
+            out.push(data[pos]);
+            pos += 1;
+        }
+    }
+    if out.len() != expected {
+        return Err(SnapshotError::InvalidCompression);
+    }
+    Ok(out)
 }
 
 /// Распаковывает сжатую ОЗУ Z80 v1 (после 30-байтного заголовка `data`).
@@ -458,7 +599,84 @@ mod tests {
         data
     }
 
-    fn assert_z80_header_fields(s: &Snapshot, border: u8, r_high: bool) {
+    const Z80_PAGE_SIZE: usize = 0x4000;
+    const Z80_EXT_LEN_V2: u16 = 23;
+    const Z80_EXT_LEN_V3: u16 = 54;
+    const Z80_EXT_LEN_V3_MGT: u16 = 55;
+
+    fn compress_page(ram: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < ram.len() {
+            let byte = ram[i];
+            let mut run = 1usize;
+            while run < 255 && i + run < ram.len() && ram[i + run] == byte {
+                run += 1;
+            }
+            if run >= 2 || byte == 0xED {
+                out.extend_from_slice(&[0xED, 0xED, run as u8, byte]);
+            } else {
+                out.push(byte);
+            }
+            i += run;
+        }
+        out
+    }
+
+    fn zero_page_compressed() -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..64 {
+            out.extend_from_slice(&[0xED, 0xED, 0xFF, 0x00]);
+        }
+        out.extend_from_slice(&[0xED, 0xED, 0x40, 0x00]);
+        out
+    }
+
+    fn z80_ext_header(ext_len: u16, pc: u16, hardware: u8, byte37: u8, flags: u8) -> Vec<u8> {
+        let mut header = z80_header(0, flags).to_vec();
+        header.extend_from_slice(&ext_len.to_le_bytes());
+        header.extend_from_slice(&pc.to_le_bytes());
+        header.push(hardware);
+        header.push(0); // if1
+        header.push(0); // flags36
+        header.push(byte37);
+        header.resize(Z80_EXT_HEADER_LEN + usize::from(ext_len), 0);
+        header
+    }
+
+    fn raw_page_block(page: u8, data: &[u8]) -> Vec<u8> {
+        assert_eq!(data.len(), Z80_PAGE_SIZE);
+        let mut block = Vec::with_capacity(3 + Z80_PAGE_SIZE);
+        block.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        block.push(page);
+        block.extend_from_slice(data);
+        block
+    }
+
+    fn compressed_page_block(page: u8, compressed: &[u8]) -> Vec<u8> {
+        let mut block = Vec::with_capacity(3 + compressed.len());
+        block.extend_from_slice(&(compressed.len() as u16).to_le_bytes());
+        block.push(page);
+        block.extend_from_slice(compressed);
+        block
+    }
+
+    fn z80_ext_snapshot(
+        ext_len: u16,
+        pc: u16,
+        hardware: u8,
+        byte37: u8,
+        flags: u8,
+        blocks: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut data = z80_ext_header(ext_len, pc, hardware, byte37, flags);
+        for block in blocks {
+            data.extend_from_slice(block);
+        }
+        data
+    }
+
+    fn assert_z80_header_fields_pc_im(s: &Snapshot, border: u8, r_high: bool, pc: u16, im: u8) {
         assert_eq!(
             (
                 s.cpu.a, s.cpu.f, s.cpu.b, s.cpu.c, s.cpu.d, s.cpu.e, s.cpu.h, s.cpu.l
@@ -480,14 +698,18 @@ mod tests {
         );
         assert_eq!(
             (s.cpu.ix, s.cpu.iy, s.cpu.sp, s.cpu.pc, s.cpu.i),
-            (0x1234, 0x5678, 0x9010, 0x8000, 0x42)
+            (0x1234, 0x5678, 0x9010, pc, 0x42)
         );
         let expected_r = (0x15 & 0x7F) | if r_high { 0x80 } else { 0 };
         assert_eq!((s.cpu.r, s.border), (expected_r, border));
         assert!(s.cpu.iff1 && !s.cpu.iff2);
-        assert_eq!((s.cpu.im, s.cpu.tstates), (2, 0));
+        assert_eq!((s.cpu.im, s.cpu.tstates), (im, 0));
         assert!(!s.cpu.halted && !s.cpu.ei_delay && !s.cpu.nmi_pending && !s.cpu.q);
         assert_eq!(s.cpu.wz, 0);
+    }
+
+    fn assert_z80_header_fields(s: &Snapshot, border: u8, r_high: bool) {
+        assert_z80_header_fields_pc_im(s, border, r_high, 0x8000, 2);
     }
 
     #[test]
@@ -699,13 +921,14 @@ mod tests {
             }
         );
 
-        // PC == 0: v2/v3 пока не поддерживаются; extension_length читается с offset 30.
+        // PC == 0: extension_length читается с offset 30; заголовок v2/v3 обрезан.
         let mut v2 = z80_header(0, 0x00).to_vec();
         v2.extend_from_slice(&23u16.to_le_bytes());
         assert_eq!(
             parse_snapshot(&v2, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
-            SnapshotError::UnsupportedZ80Version {
-                extension_length: 23
+            SnapshotError::Truncated {
+                needed: 55,
+                got: 32
             }
         );
         assert_eq!(
@@ -719,10 +942,316 @@ mod tests {
         v3.extend_from_slice(&54u16.to_le_bytes());
         assert_eq!(
             parse_snapshot(&v3, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
-            SnapshotError::UnsupportedZ80Version {
-                extension_length: 54
+            SnapshotError::Truncated {
+                needed: 86,
+                got: 32
             }
         );
+    }
+
+    #[test]
+    fn z80_v2_uncompressed_pages() {
+        let rom = [0u8; 0x4000];
+        let mut page8 = vec![0u8; Z80_PAGE_SIZE];
+        page8[0] = 0x81;
+        page8[Z80_PAGE_SIZE - 1] = 0x82;
+        let mut page4 = vec![0u8; Z80_PAGE_SIZE];
+        page4[..3].copy_from_slice(&[0x04, 0x18, 0xFE]); // INC B; JR $
+        page4[Z80_PAGE_SIZE - 1] = 0x44;
+        let mut page5 = vec![0u8; Z80_PAGE_SIZE];
+        page5[0] = 0x51;
+        page5[Z80_PAGE_SIZE - 1] = 0x52;
+
+        let mut data = z80_ext_snapshot(
+            Z80_EXT_LEN_V2,
+            0x8000,
+            0,
+            0,
+            0x07, // border=3, R bit7
+            &[
+                raw_page_block(4, &page4),
+                raw_page_block(5, &page5),
+                raw_page_block(8, &page8),
+            ],
+        );
+        data[29] = 1; // IM 1
+
+        let s = parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap();
+        assert_z80_header_fields_pc_im(&s, 3, true, 0x8000, 1);
+        assert_eq!(&s.ram[..Z80_PAGE_SIZE], &page8[..]);
+        assert_eq!(&s.ram[Z80_PAGE_SIZE..2 * Z80_PAGE_SIZE], &page4[..]);
+        assert_eq!(&s.ram[2 * Z80_PAGE_SIZE..], &page5[..]);
+        // Автоопределение: длина не 49 179 => Z80.
+        let auto = parse_snapshot(&data, None, &rom).unwrap();
+        assert_eq!((auto.cpu.pc, auto.border), (0x8000, 3));
+    }
+
+    #[test]
+    fn z80_v3_compressed_pages_without_marker() {
+        let rom = [0u8; 0x4000];
+        let zero_compressed = zero_page_compressed();
+        assert_eq!(zero_compressed.len(), 260);
+
+        let mut page8 = vec![0u8; Z80_PAGE_SIZE];
+        page8[0] = 0x5A; // одиночный литерал
+        page8[1] = 0xED; // одиночный ED через RLE с count=1
+        page8[0x2000] = 0x33;
+        page8[Z80_PAGE_SIZE - 1] = 0xA5;
+        let page4 = vec![0u8; Z80_PAGE_SIZE];
+        let mut page5 = vec![0x55u8; Z80_PAGE_SIZE];
+        page5[0] = 0x12;
+        page5[Z80_PAGE_SIZE - 1] = 0x34;
+
+        let blocks = [
+            compressed_page_block(8, &compress_page(&page8)),
+            compressed_page_block(4, &zero_compressed),
+            compressed_page_block(5, &compress_page(&page5)),
+        ];
+        for ext_len in [Z80_EXT_LEN_V3, Z80_EXT_LEN_V3_MGT] {
+            let data = z80_ext_snapshot(
+                ext_len, 0x9ABC, 0, 0, 0x03, // border=1, R bit7
+                &blocks,
+            );
+            let s = parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap();
+            assert_z80_header_fields_pc_im(&s, 1, true, 0x9ABC, 2);
+            assert_eq!(&s.ram[..Z80_PAGE_SIZE], &page8[..]);
+            assert_eq!(&s.ram[Z80_PAGE_SIZE..2 * Z80_PAGE_SIZE], &page4[..]);
+            assert_eq!(&s.ram[2 * Z80_PAGE_SIZE..], &page5[..]);
+        }
+    }
+
+    #[test]
+    fn z80_v2_v3_ignores_v1_hardware_and_compression_flag_bits() {
+        let rom = [0u8; 0x4000];
+        let zero = vec![0u8; Z80_PAGE_SIZE];
+        let blocks = [
+            raw_page_block(8, &zero),
+            raw_page_block(4, &zero),
+            raw_page_block(5, &zero),
+        ];
+        for ext_len in [Z80_EXT_LEN_V2, Z80_EXT_LEN_V3] {
+            let data = z80_ext_snapshot(
+                ext_len, 0x8000, 0, 0,
+                0x37, // border=3, R bit7, биты 4 (SamRam) и 5 (сжатие) v1
+                &blocks,
+            );
+            let s = parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap();
+            assert_z80_header_fields_pc_im(&s, 3, true, 0x8000, 2);
+
+            let ff = z80_ext_snapshot(ext_len, 0x8000, 0, 0, 0xFF, &blocks);
+            let s = parse_snapshot(&ff, Some(SnapshotFormat::Z80), &rom).unwrap();
+            assert_z80_header_fields_pc_im(&s, 0, true, 0x8000, 2);
+        }
+    }
+
+    #[test]
+    fn z80_v2_v3_errors() {
+        let rom = [0u8; 0x4000];
+        let zero_compressed = zero_page_compressed();
+        let valid_v2 = |ext_len: u16| {
+            z80_ext_snapshot(
+                ext_len,
+                0x8000,
+                0,
+                0,
+                0,
+                &[
+                    compressed_page_block(8, &zero_compressed),
+                    compressed_page_block(4, &zero_compressed),
+                    compressed_page_block(5, &zero_compressed),
+                ],
+            )
+        };
+
+        // ext_len 24/56 -> UnsupportedZ80Version.
+        for ext_len in [24u16, 56] {
+            let data = z80_ext_header(ext_len, 0x8000, 0, 0, 0);
+            assert_eq!(
+                parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+                SnapshotError::UnsupportedZ80Version {
+                    extension_length: ext_len
+                }
+            );
+        }
+
+        // hardware mode 4/6/1 -> UnsupportedHardware.
+        for mode in [4u8, 6, 1] {
+            let data = z80_ext_snapshot(Z80_EXT_LEN_V2, 0x8000, mode, 0, 0, &[]);
+            assert_eq!(
+                parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+                SnapshotError::UnsupportedHardware { mode }
+            );
+        }
+        // byte37 bit7 -> UnsupportedHardware.
+        let bad_r37 = z80_ext_snapshot(Z80_EXT_LEN_V2, 0x8000, 0, 0x80, 0, &[]);
+        assert_eq!(
+            parse_snapshot(&bad_r37, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+            SnapshotError::UnsupportedHardware { mode: 0 }
+        );
+
+        // Страница 3/9 -> UnsupportedPage.
+        for page in [3u8, 9] {
+            let data = z80_ext_snapshot(
+                Z80_EXT_LEN_V2,
+                0x8000,
+                0,
+                0,
+                0,
+                &[compressed_page_block(page, &zero_compressed)],
+            );
+            assert_eq!(
+                parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+                SnapshotError::UnsupportedPage { page }
+            );
+        }
+
+        // Повтор страницы -> DuplicatePage.
+        let duplicate = z80_ext_snapshot(
+            Z80_EXT_LEN_V2,
+            0x8000,
+            0,
+            0,
+            0,
+            &[
+                compressed_page_block(8, &zero_compressed),
+                compressed_page_block(4, &zero_compressed),
+                compressed_page_block(4, &zero_compressed),
+                compressed_page_block(5, &zero_compressed),
+            ],
+        );
+        assert_eq!(
+            parse_snapshot(&duplicate, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+            SnapshotError::DuplicatePage { page: 4 }
+        );
+
+        // Нет страниц 8/4/5 -> MissingPage.
+        for (blocks, page) in [
+            (vec![], 8u8),
+            (
+                vec![
+                    compressed_page_block(4, &zero_compressed),
+                    compressed_page_block(5, &zero_compressed),
+                ],
+                8,
+            ),
+            (
+                vec![
+                    compressed_page_block(8, &zero_compressed),
+                    compressed_page_block(5, &zero_compressed),
+                ],
+                4,
+            ),
+            (
+                vec![
+                    compressed_page_block(8, &zero_compressed),
+                    compressed_page_block(4, &zero_compressed),
+                ],
+                5,
+            ),
+        ] {
+            let data = z80_ext_snapshot(Z80_EXT_LEN_V2, 0x8000, 0, 0, 0, &blocks);
+            assert_eq!(
+                parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+                SnapshotError::MissingPage { page }
+            );
+        }
+
+        // Обрезка расширенного заголовка v2/v3.
+        for (ext_len, cut) in [
+            (Z80_EXT_LEN_V2, 54usize),
+            (Z80_EXT_LEN_V3, 85),
+            (Z80_EXT_LEN_V3_MGT, 86),
+        ] {
+            let header = z80_ext_header(ext_len, 0x8000, 0, 0, 0);
+            assert_eq!(
+                parse_snapshot(&header[..cut], Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+                SnapshotError::Truncated {
+                    needed: Z80_EXT_HEADER_LEN + usize::from(ext_len),
+                    got: cut
+                }
+            );
+        }
+
+        // Обрезка заголовка блока.
+        let mut data = z80_ext_header(Z80_EXT_LEN_V2, 0x8000, 0, 0, 0);
+        data.push(0x00);
+        assert_eq!(
+            parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+            SnapshotError::Truncated {
+                needed: 55 + 3,
+                got: 56
+            }
+        );
+
+        // Обрезка сырой страницы.
+        let mut data = z80_ext_header(Z80_EXT_LEN_V2, 0x8000, 0, 0, 0);
+        data.extend_from_slice(&[0xFF, 0xFF, 8]);
+        data.extend_from_slice(&[0u8; 100]);
+        assert_eq!(
+            parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+            SnapshotError::Truncated {
+                needed: 55 + 3 + Z80_PAGE_SIZE,
+                got: 55 + 3 + 100
+            }
+        );
+
+        // Обрезка сжатой страницы.
+        let mut data = z80_ext_header(Z80_EXT_LEN_V2, 0x8000, 0, 0, 0);
+        data.extend_from_slice(&(zero_compressed.len() as u16).to_le_bytes());
+        data.push(8);
+        data.extend_from_slice(&zero_compressed[..zero_compressed.len() - 1]);
+        assert_eq!(
+            parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+            SnapshotError::Truncated {
+                needed: 55 + 3 + zero_compressed.len(),
+                got: 55 + 3 + zero_compressed.len() - 1
+            }
+        );
+
+        // Лишние 1–2 байта после блоков -> Truncated.
+        let base = valid_v2(Z80_EXT_LEN_V2);
+        for extra in [1usize, 2] {
+            let mut data = base.clone();
+            data.resize(base.len() + extra, 0xAA);
+            assert_eq!(
+                parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+                SnapshotError::Truncated {
+                    needed: base.len() + 3,
+                    got: base.len() + extra
+                }
+            );
+        }
+
+        // Сжатая страница не 16384 -> InvalidCompression.
+        let mut overflow = Vec::new();
+        for _ in 0..65 {
+            overflow.extend_from_slice(&[0xED, 0xED, 0xFF, 0x00]);
+        }
+        let mut beyond_size = zero_compressed.clone();
+        beyond_size.extend_from_slice(&[0xED, 0xED, 0x01, 0x00]);
+        for bad in [
+            vec![0x00],
+            vec![0xED, 0xED, 0x00, 0x00],
+            vec![0xED, 0xED, 0x03],
+            overflow,
+            beyond_size,
+        ] {
+            let data = z80_ext_snapshot(
+                Z80_EXT_LEN_V2,
+                0x8000,
+                0,
+                0,
+                0,
+                &[compressed_page_block(8, &bad)],
+            );
+            assert_eq!(
+                parse_snapshot(&data, Some(SnapshotFormat::Z80), &rom).unwrap_err(),
+                SnapshotError::InvalidCompression
+            );
+        }
+        // Валидный v2-снапшот для контроля.
+        let s = parse_snapshot(&base, Some(SnapshotFormat::Z80), &rom).unwrap();
+        assert_eq!(s.cpu.pc, 0x8000);
     }
 
     #[test]
