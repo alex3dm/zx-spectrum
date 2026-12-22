@@ -58,13 +58,55 @@ pub fn run(args: AppArgs) -> Result<(), String> {
         _context: None,
         window: None,
         last_title: String::new(),
+        presented: PresentTracker::new(),
+        fatal_error: None,
     };
 
     let event_loop =
         EventLoop::new().map_err(|err| format!("не удалось создать цикл событий: {err}"))?;
     event_loop
         .run_app(&mut app)
-        .map_err(|err| format!("ошибка цикла событий: {err}"))
+        .map_err(|err| format!("ошибка цикла событий: {err}"))?;
+    if let Some(err) = app.fatal_error.take() {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Последний успешно показанный кадр и размер поверхности.
+///
+/// Позволяет не запрашивать перерисовку из `about_to_wait`, если содержимое
+/// кадра и размер окна не изменились; события ОС (`RedrawRequested`, resize)
+/// по-прежнему рисуют безусловно.
+struct PresentTracker {
+    frame: Vec<u32>,
+    size: Option<(u32, u32)>,
+}
+
+impl PresentTracker {
+    fn new() -> Self {
+        Self {
+            frame: vec![0; render::FRAME_PIXELS],
+            size: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.size = None;
+    }
+
+    fn needs_redraw(&self, frame: &[u32], size: (u32, u32)) -> bool {
+        self.size != Some(size) || self.frame.as_slice() != frame
+    }
+
+    fn mark_presented(&mut self, frame: &[u32], size: (u32, u32)) {
+        if self.frame.len() == frame.len() {
+            self.frame.copy_from_slice(frame);
+        } else {
+            self.frame = frame.to_vec();
+        }
+        self.size = Some(size);
+    }
 }
 
 struct App {
@@ -79,6 +121,8 @@ struct App {
     _context: Option<Context<Arc<Window>>>,
     window: Option<Arc<Window>>,
     last_title: String,
+    presented: PresentTracker,
+    fatal_error: Option<String>,
 }
 
 impl App {
@@ -174,24 +218,50 @@ impl App {
         };
         if let Err(err) = surface.resize(width, height) {
             eprintln!("ошибка изменения размера поверхности: {err}");
+            self.presented.invalidate();
             return;
         }
+        let frame = self.session.machine().framebuffer();
         match surface.buffer_mut() {
             Ok(mut buffer) => {
                 if let Err(err) = render::scale_frame(
-                    self.session.machine().framebuffer(),
+                    frame,
                     &mut buffer,
                     size.width as usize,
                     size.height as usize,
                 ) {
                     eprintln!("ошибка отрисовки кадра: {err}");
+                    self.presented.invalidate();
                     return;
                 }
                 if let Err(err) = buffer.present() {
                     eprintln!("ошибка показа кадра: {err}");
+                    self.presented.invalidate();
+                } else {
+                    self.presented
+                        .mark_presented(frame, (size.width, size.height));
                 }
             }
-            Err(err) => eprintln!("ошибка получения буфера поверхности: {err}"),
+            Err(err) => {
+                eprintln!("ошибка получения буфера поверхности: {err}");
+                self.presented.invalidate();
+            }
+        }
+    }
+
+    fn request_redraw_if_changed(&self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if self.presented.needs_redraw(
+            self.session.machine().framebuffer(),
+            (size.width, size.height),
+        ) {
+            window.request_redraw();
         }
     }
 }
@@ -199,6 +269,7 @@ impl App {
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(window) = &self.window {
+            self.presented.invalidate();
             window.request_redraw();
             return;
         }
@@ -211,7 +282,7 @@ impl ApplicationHandler for App {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(err) => {
-                eprintln!("не удалось создать окно: {err}");
+                self.fatal_error = Some(format!("не удалось создать окно: {err}"));
                 event_loop.exit();
                 return;
             }
@@ -219,7 +290,7 @@ impl ApplicationHandler for App {
         let context = match Context::new(window.clone()) {
             Ok(context) => context,
             Err(err) => {
-                eprintln!("не удалось создать контекст softbuffer: {err}");
+                self.fatal_error = Some(format!("не удалось создать контекст softbuffer: {err}"));
                 event_loop.exit();
                 return;
             }
@@ -227,7 +298,8 @@ impl ApplicationHandler for App {
         let surface = match Surface::new(&context, window.clone()) {
             Ok(surface) => surface,
             Err(err) => {
-                eprintln!("не удалось создать поверхность softbuffer: {err}");
+                self.fatal_error =
+                    Some(format!("не удалось создать поверхность softbuffer: {err}"));
                 event_loop.exit();
                 return;
             }
@@ -237,6 +309,7 @@ impl ApplicationHandler for App {
         self.window = Some(window.clone());
         self._context = Some(context);
         self.surface = Some(surface);
+        self.presented.invalidate();
         window.request_redraw();
     }
 
@@ -249,6 +322,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) => {
+                self.presented.invalidate();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -271,6 +345,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 let actions = self.input.focus_lost();
                 self.apply_actions(actions);
+                self.modifiers = ModifiersState::empty();
             }
             _ => {}
         }
@@ -295,14 +370,41 @@ impl ApplicationHandler for App {
                 self.scratch.clear();
                 // Лента может остановиться сама в конце, без ввода пользователя.
                 self.sync_title();
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.request_redraw_if_changed();
                 event_loop.set_control_flow(ControlFlow::Poll);
             }
             PaceStep::Wait(duration) => {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + duration));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn present_tracker_skips_only_unchanged_frames_and_size() {
+        let mut tracker = PresentTracker::new();
+        let mut frame = vec![0u32; render::FRAME_PIXELS];
+        let size = (896, 624);
+
+        // Первый кадр всегда требует отрисовки.
+        assert!(tracker.needs_redraw(&frame, size));
+        tracker.mark_presented(&frame, size);
+        assert!(!tracker.needs_redraw(&frame, size));
+
+        // Изменение размера требует перерисовки даже при том же кадре.
+        assert!(tracker.needs_redraw(&frame, (1000, 700)));
+        // Изменение содержимого кадра требует перерисовки.
+        frame[0] = 0xD7D7D7;
+        assert!(tracker.needs_redraw(&frame, size));
+        tracker.mark_presented(&frame, size);
+        assert!(!tracker.needs_redraw(&frame, size));
+
+        // Сброс (новое окно/resume/ошибка) снова включает перерисовку.
+        tracker.invalidate();
+        assert!(tracker.needs_redraw(&frame, size));
     }
 }

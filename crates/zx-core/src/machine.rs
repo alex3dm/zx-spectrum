@@ -511,6 +511,64 @@ mod tests {
     }
 
     #[test]
+    fn inc_hl_contends_internal_cycles_at_ir_address() {
+        // INC HL (0x23) в контеншн-области: выборка M1 4T+6 -> t=14345,
+        // R становится 0x01; 2 внутренних такта с адресом IR=0x5B01:
+        // 14345 (слот 2, delay 4) + 14350 (слот 7, delay 0) = wait 4.
+        // Итого 14335 + 4 + 6 + 2 + 4 = 14351.
+        let rom = [0u8; 0x4000];
+        let mut m = Machine::new(&rom, Config::default()).unwrap();
+        m.poke_mem(0x5B00, 0x23);
+        m.cpu_mut().pc = 0x5B00;
+        m.cpu_mut().i = 0x5B;
+        m.cpu_mut().tstates = 14_335;
+        m.step_instruction();
+        assert_eq!(m.cpu().h, 0);
+        assert_eq!(m.cpu().l, 1);
+        assert_eq!(m.tstates(), 14_351);
+
+        // Контроль вне контеншн-области (IR=0x9001): ровно 6 T без ожиданий.
+        let mut m = Machine::new(&rom, Config::default()).unwrap();
+        m.poke_mem(0x9000, 0x23);
+        m.cpu_mut().pc = 0x9000;
+        m.cpu_mut().i = 0x90;
+        m.cpu_mut().tstates = 14_335;
+        m.step_instruction();
+        assert_eq!(m.tstates(), 14_341);
+    }
+
+    #[test]
+    fn ldi_contends_internal_cycles_at_de_address() {
+        // LDI (ED A0): код с 0x8000 (не контеншн): fetch ED 4T -> 14339,
+        // fetch A0 4T -> 14343; чтение (HL=0x9000) 3T -> 14346;
+        // запись (DE=0x4000, t=14346, слот 3) wait 3 -> 14352;
+        // 2 внутренних такта с адресом DE=0x4000: 14352 (слот 1, delay 5)
+        // и 14358 (слот 7, delay 0) = wait 5 -> 14359.
+        let rom = [0u8; 0x4000];
+        let mut m = Machine::new(&rom, Config::default()).unwrap();
+        m.poke_mem(0x8000, 0xED);
+        m.poke_mem(0x8001, 0xA0);
+        m.poke_mem(0x9000, 0x42);
+        m.cpu_mut().pc = 0x8000;
+        m.cpu_mut().h = 0x90;
+        m.cpu_mut().l = 0x00;
+        m.cpu_mut().d = 0x40;
+        m.cpu_mut().e = 0x00;
+        m.cpu_mut().b = 0x00;
+        m.cpu_mut().c = 0x01;
+        m.cpu_mut().tstates = 14_335;
+        m.step_instruction();
+        assert_eq!(m.cpu().h, 0x90);
+        assert_eq!(m.cpu().l, 0x01);
+        assert_eq!(m.cpu().d, 0x40);
+        assert_eq!(m.cpu().e, 0x01);
+        assert_eq!(m.cpu().b, 0x00);
+        assert_eq!(m.cpu().c, 0x00);
+        assert_eq!(m.peek_mem(0x4000), 0x42);
+        assert_eq!(m.tstates(), 14_359);
+    }
+
+    #[test]
     fn write_mem_effect_time_and_contended_write() {
         // t=14334: запись успевает к выборке bitmap 0x4000 на 14338 -> ячейка 0 белая
         let rom = [0u8; 0x4000];

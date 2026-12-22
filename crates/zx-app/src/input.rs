@@ -377,6 +377,15 @@ mod tests {
     }
 
     #[test]
+    fn all_keys_match_spectrum_key_discriminants() {
+        assert_eq!(KEY_COUNT, 40);
+        assert_eq!(ALL_KEYS.len(), KEY_COUNT);
+        for (index, &key) in ALL_KEYS.iter().enumerate() {
+            assert_eq!(key as usize, index, "{key:?}");
+        }
+    }
+
+    #[test]
     fn letters_digits_shifts_space_enter() {
         let mut input = InputState::new();
         let m = none();

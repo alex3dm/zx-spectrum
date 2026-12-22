@@ -73,13 +73,32 @@ pub fn scale_frame(
         });
     }
 
-    dst.fill(0);
-
     let scale = (width / FRAME_WIDTH).min(height / FRAME_HEIGHT).max(1);
     let scaled_width = FRAME_WIDTH * scale;
     let scaled_height = FRAME_HEIGHT * scale;
     let ox = width.saturating_sub(scaled_width) / 2;
     let oy = height.saturating_sub(scaled_height) / 2;
+
+    // При полном покрытии кадра весь буфер всё равно перезаписывается ниже,
+    // поэтому фон можно не очищать (типичный случай Retina 4x/896x624 без полей).
+    let covers_target = ox == 0 && oy == 0 && scaled_width >= width && scaled_height >= height;
+    if !covers_target {
+        dst.fill(0);
+    }
+
+    // Горизонтальные спаны одинаковы для всех строк: считаем их один раз,
+    // чтобы в цикле заполнять каждую строку срезами через fill().
+    let mut spans = [(0usize, 0usize); FRAME_WIDTH];
+    let mut span_count = 0;
+    for (sx, span) in spans.iter_mut().enumerate() {
+        let dx_start = ox + sx * scale;
+        if dx_start >= width {
+            break;
+        }
+        let dx_end = dx_start.saturating_add(scale).min(width);
+        *span = (dx_start, dx_end);
+        span_count += 1;
+    }
 
     for sy in 0..FRAME_HEIGHT {
         let dy_start = oy + sy * scale;
@@ -87,18 +106,12 @@ pub fn scale_frame(
             break;
         }
         let dy_end = dy_start.saturating_add(scale).min(height);
-        for sx in 0..FRAME_WIDTH {
-            let dx_start = ox + sx * scale;
-            if dx_start >= width {
-                break;
-            }
-            let dx_end = dx_start.saturating_add(scale).min(width);
-            let color = src[sy * FRAME_WIDTH + sx];
-            for dy in dy_start..dy_end {
-                let row = dy * width;
-                for dx in dx_start..dx_end {
-                    dst[row + dx] = color;
-                }
+        let src_row = &src[sy * FRAME_WIDTH..(sy + 1) * FRAME_WIDTH];
+        for dy in dy_start..dy_end {
+            let row = dy * width;
+            let dst_row = &mut dst[row..row + width];
+            for (sx, &(dx_start, dx_end)) in spans[..span_count].iter().enumerate() {
+                dst_row[dx_start..dx_end].fill(src_row[sx]);
             }
         }
     }
@@ -163,6 +176,54 @@ mod tests {
         assert_eq!(dst[dst_index(234, 71, 1366)], 0);
         assert_eq!(dst[dst_index(235 + 895, 72 + 623, 1366)], last);
         assert_eq!(dst[dst_index(235 + 896, 72, 1366)], 0);
+    }
+
+    #[test]
+    fn full_cover_overwrites_entire_buffer_without_clear() {
+        let src = src_pattern();
+        let (width, height) = (FRAME_WIDTH * 4, FRAME_HEIGHT * 4);
+        let mut dst = vec![0xFFFF_FFFF; width * height];
+        assert_eq!(scale_frame(&src, &mut dst, width, height), Ok(()));
+        for sy in 0..FRAME_HEIGHT {
+            for dy in sy * 4..(sy + 1) * 4 {
+                let row = &dst[dy * width..(dy + 1) * width];
+                for (sx, chunk) in row.as_chunks::<4>().0.iter().enumerate() {
+                    let expected = src[sy * FRAME_WIDTH + sx];
+                    assert!(
+                        chunk.iter().all(|&pixel| pixel == expected),
+                        "sy={sy} dy={dy} sx={sx}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn letterbox_still_clears_borders() {
+        let src = src_pattern();
+        let (width, height) = (900, 626);
+        let mut dst = vec![0xFFFF_FFFF; width * height];
+        assert_eq!(scale_frame(&src, &mut dst, width, height), Ok(()));
+        // scale=2, поля ox=2, oy=1: верхняя строка и боковые поля чёрные.
+        assert!(dst[..width].iter().all(|&pixel| pixel == 0));
+        for y in 1..1 + FRAME_HEIGHT * 2 {
+            assert!(dst[y * width..y * width + 2].iter().all(|&p| p == 0));
+            assert!(
+                dst[y * width + 2 + FRAME_WIDTH * 2..(y + 1) * width]
+                    .iter()
+                    .all(|&p| p == 0)
+            );
+        }
+        assert!(
+            dst[height * width - width..]
+                .iter()
+                .all(|&pixel| pixel == 0)
+        );
+        assert_eq!(dst[dst_index(2, 1, width)], src[0]);
+        assert_eq!(
+            dst[dst_index(2 + FRAME_WIDTH * 2 - 1, 1 + FRAME_HEIGHT * 2 - 1, width)],
+            src[FRAME_PIXELS - 1]
+        );
     }
 
     #[test]

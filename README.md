@@ -15,7 +15,7 @@
 
 - **Rust stable**, edition 2024. Для зависимости `rfd 0.18` требуется **rustc ≥ 1.92** (проверено на `rustc 1.100.1`, macOS 15.6.1 arm64).
 - Крейты кроссплатформенные (macOS/Linux/Windows); разработка и приёмка выполнялись на macOS.
-- Зависимости: `zx-core` и `zx-cli` — только стандартная библиотека; `zx-app` — `winit 0.30.13`, `softbuffer 0.4.8`, `cpal 0.18.2`, `rfd 0.18.0`. В коде крейтов используется `#![forbid(unsafe_code)]`.
+- Зависимости: `zx-core` — без внешних зависимостей (только стандартная библиотека), `zx-cli` — только стандартная библиотека и локальный `zx-core` (внешних крейтов нет); `zx-app` — `winit 0.30.13`, `softbuffer 0.4.8`, `cpal 0.18.2`, `rfd 0.18.0`. В коде крейтов используется `#![forbid(unsafe_code)]`.
 - **ПЗУ в репозиторий не входит.** Для запуска нужен собственный файл `48.rom` (оригинальное ПЗУ ZX Spectrum 48K, ровно **16 384 байта**). По умолчанию `zx-spectrum` ищет его в `roms/48.rom`; путь можно задать флагом `--rom <путь>` (у `zx-cli` флаг `--rom` обязателен). Каталог `roms/` в `.gitignore`.
 
 Сборка release-версии:
@@ -193,8 +193,8 @@ cargo test --workspace
 cargo test --release -p zx-core --test z80test -- --ignored
 ```
 
-- `cargo test --workspace` — юнит- и интеграционные тесты ядра (CPU, ULA, контеншн, floating bus, видео, звук, лента, снапшоты), фронтенда (`render`, `input`, `session`, `audio`, `pacing`, аргументы) и `zx-cli`. Тесты с реальным ПЗУ (`boot_rom`, `z80test`) пропускаются, если `roms/48.rom` отсутствует.
-- `cargo test --release -p zx-core --test z80test -- --ignored` — 6 длинных тестов набора **raxoft z80test 1.2a** (Patrik Rak, лицензия MIT): `z80doc`, `z80full`, `z80flags`, `z80docflags`, `z80ccf`, `z80memptr`. Нужен `roms/48.rom`; тесты гоняют реальные TAP-файлы на настоящем ROM 48K. Источник, версия и лицензия: [`testdata/z80test/SOURCE.md`](testdata/z80test/SOURCE.md), [`testdata/z80test/license.txt`](testdata/z80test/license.txt).
+- `cargo test --workspace` — юнит- и интеграционные тесты ядра (CPU, ULA, контеншн, floating bus, видео, звук, лента, снапшоты), фронтенда (`render`, `input`, `session`, `audio`, `pacing`, аргументы) и `zx-cli`. Интеграционный тест `boot_rom` с реальным ПЗУ пропускается, если `roms/48.rom` отсутствует; длинные тесты `z80test` помечены `#[ignore]` и в `cargo test --workspace` не выполняются (видны как `ignored`) — для них нужна отдельная команда ниже.
+- `cargo test --release -p zx-core --test z80test -- --ignored` — 6 длинных тестов набора **raxoft z80test 1.2a** (Patrik Rak, лицензия MIT): `z80doc`, `z80full`, `z80flags`, `z80docflags`, `z80ccf`, `z80memptr`. Нужен `roms/48.rom`; без него тесты также завершаются без ошибки (skip). Тесты гоняют реальные TAP-файлы на настоящем ROM 48K. Источник, версия и лицензия: [`testdata/z80test/SOURCE.md`](testdata/z80test/SOURCE.md), [`testdata/z80test/license.txt`](testdata/z80test/license.txt).
 - Дополнительно: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --check`, `cargo run -p zx-app -- --help`.
 
 Результаты приёмочных прогонов (тайминговые тесты Minfo, ZX Spectrum Timing Tests 48K, ULA Test 3; демо Aura Tunnel и Another World; игры Berzerk, Minesweeper 48, Snaked, Cheril of the Bosque, Sir Ababol, Solomon's Key Part Three), источники, SHA-256 файлов, команды и ограничения собраны в [`docs/compatibility.md`](docs/compatibility.md). ROM, игры и демо в репозиторий не коммитятся; в `testdata/` лежат только свободные тестовые материалы с указанием источника и лицензии.
