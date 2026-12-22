@@ -3,6 +3,7 @@ use crate::bus::Bus;
 use crate::cpu::Cpu;
 use crate::input::{JoystickState, Keyboard, SpectrumKey, is_kempston_port};
 use crate::memory::{Memory, ROM_SIZE};
+use crate::snapshot::{Snapshot, SnapshotError, SnapshotFormat, parse_snapshot};
 use crate::tape::{TapeError, TapePlayer, TapeProgram};
 use crate::ula::{Ula, contention_delay, floating_bus_byte};
 
@@ -34,6 +35,8 @@ pub enum Error {
     InvalidSampleRate,
     /// Ошибка разбора ленты TAP/TZX.
     Tape(TapeError),
+    /// Ошибка разбора снапшота SNA/Z80.
+    Snapshot(SnapshotError),
 }
 
 impl std::fmt::Display for Error {
@@ -46,6 +49,7 @@ impl std::fmt::Display for Error {
                 write!(f, "частота дискретизации должна быть больше нуля")
             }
             Error::Tape(err) => write!(f, "ошибка ленты: {err}"),
+            Error::Snapshot(err) => write!(f, "ошибка снапшота: {err}"),
         }
     }
 }
@@ -54,6 +58,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Tape(err) => Some(err),
+            Error::Snapshot(err) => Some(err),
             _ => None,
         }
     }
@@ -110,6 +115,38 @@ impl Machine {
         let program = TapeProgram::parse(data).map_err(Error::Tape)?;
         self.tape = Some(TapePlayer::new(program));
         Ok(())
+    }
+
+    /// Загружает снапшот SNA или Z80, определяя формат по длине данных:
+    /// 49 179 байт — SNA, иначе Z80.
+    ///
+    /// При ошибке разбора состояние машины не меняется. При успехе
+    /// заменяются ОЗУ, процессор и ULA (с бордюром снапшота), время
+    /// сбрасывается в ноль, звук пересоздаётся, лента вынимается;
+    /// клавиатура и Kempston сохраняются.
+    pub fn load_snapshot(&mut self, data: &[u8]) -> Result<(), Error> {
+        let snap = parse_snapshot(data, None, self.memory.rom()).map_err(Error::Snapshot)?;
+        self.apply_snapshot(snap);
+        Ok(())
+    }
+
+    /// Загружает снапшот в принудительно указанном формате.
+    ///
+    /// Ошибка разбора не меняет состояние машины; при успехе выполняется
+    /// то же применение, что и в [`Machine::load_snapshot`].
+    pub fn load_snapshot_as(&mut self, data: &[u8], format: SnapshotFormat) -> Result<(), Error> {
+        let snap =
+            parse_snapshot(data, Some(format), self.memory.rom()).map_err(Error::Snapshot)?;
+        self.apply_snapshot(snap);
+        Ok(())
+    }
+
+    fn apply_snapshot(&mut self, snap: Snapshot) {
+        self.memory.load_ram(&snap.ram);
+        self.cpu = snap.cpu;
+        self.ula = Ula::with_border(snap.border);
+        self.audio = Audio::new(self.sample_rate);
+        self.tape = None;
     }
 
     /// Запускает воспроизведение ленты с текущей позиции.

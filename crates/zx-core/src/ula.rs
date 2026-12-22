@@ -116,6 +116,16 @@ impl Ula {
         }
     }
 
+    /// Создаёт ULA в начале кадра с заданным бордюром (младшие 3 бита)
+    /// и пустыми буферами.
+    pub(crate) fn with_border(border: u8) -> Self {
+        let mut ula = Self::new();
+        let border = border & 0x07;
+        ula.border_pending = border;
+        ula.border_latched = border;
+        ula
+    }
+
     /// Текущее время ULA в T-тактах.
     #[cfg(test)]
     pub fn time(&self) -> u64 {

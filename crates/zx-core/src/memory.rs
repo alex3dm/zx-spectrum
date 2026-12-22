@@ -27,6 +27,16 @@ impl Memory {
         }
     }
 
+    /// Возвращает ПЗУ машины.
+    pub fn rom(&self) -> &[u8; ROM_SIZE] {
+        &self.rom
+    }
+
+    /// Заменяет содержимое ОЗУ целиком.
+    pub fn load_ram(&mut self, ram: &[u8; RAM_SIZE]) {
+        self.ram = *ram;
+    }
+
     /// Записывает байт в ОЗУ; запись в ПЗУ (`addr < 0x4000`) игнорируется.
     pub fn write(&mut self, addr: u16, val: u8) {
         if addr >= 0x4000 {
