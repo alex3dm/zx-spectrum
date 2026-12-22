@@ -1,11 +1,13 @@
-//! Разбор ленты ZX Spectrum (TAP и TZX) в программу блоков.
+//! Разбор ленты ZX Spectrum (TAP и TZX) в программу блоков и её воспроизведение.
 //!
-//! Crate-private модель `TapeProgram`/`TapeBlock` потребляется тестами и
-//! плеером ленты, который подключается следующим этапом.
-#![allow(dead_code)]
+//! Crate-private модель `TapeProgram`/`TapeBlock` потребляется плеером ленты
+//! и тестами.
 
+mod player;
 mod tap;
 mod tzx;
+
+pub(crate) use player::TapePlayer;
 
 use std::fmt;
 

@@ -3,6 +3,7 @@ use crate::bus::Bus;
 use crate::cpu::Cpu;
 use crate::input::{JoystickState, Keyboard, SpectrumKey, is_kempston_port};
 use crate::memory::{Memory, ROM_SIZE};
+use crate::tape::{TapeError, TapePlayer, TapeProgram};
 use crate::ula::{Ula, contention_delay, floating_bus_byte};
 
 /// Настройки создания [`Machine`].
@@ -31,6 +32,8 @@ pub enum Error {
     },
     /// Частота дискретизации равна нулю.
     InvalidSampleRate,
+    /// Ошибка разбора ленты TAP/TZX.
+    Tape(TapeError),
 }
 
 impl std::fmt::Display for Error {
@@ -42,11 +45,19 @@ impl std::fmt::Display for Error {
             Error::InvalidSampleRate => {
                 write!(f, "частота дискретизации должна быть больше нуля")
             }
+            Error::Tape(err) => write!(f, "ошибка ленты: {err}"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Tape(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 /// Машина ZX Spectrum 48K: процессор, ULA, память, звук и устройства ввода.
 pub struct Machine {
@@ -56,7 +67,7 @@ pub struct Machine {
     memory: Memory,
     keyboard: Keyboard,
     kempston: JoystickState,
-    ear_level: bool,
+    tape: Option<TapePlayer>,
     sample_rate: u32,
 }
 
@@ -77,17 +88,61 @@ impl Machine {
             memory: Memory::new(rom_arr),
             keyboard: Keyboard::new(),
             kempston: JoystickState::default(),
-            ear_level: false,
+            tape: None,
             sample_rate: config.sample_rate,
         })
     }
 
-    /// Сбрасывает процессор, ULA и звук; ОЗУ, клавиатура, джойстик и уровень
-    /// ленты сохраняются.
+    /// Сбрасывает процессор, ULA и звук; ОЗУ, клавиатура и джойстик
+    /// сохраняются, лента (если вставлена) перематывается на паузу в начало.
     pub fn reset(&mut self) {
         self.cpu = Cpu::new();
         self.ula = Ula::new();
         self.audio = Audio::new(self.sample_rate);
+        if let Some(tape) = self.tape.as_mut() {
+            tape.rewind();
+        }
+    }
+
+    /// Разбирает и вставляет ленту TAP/TZX; при ошибке существующая лента не
+    /// меняется. Успешная вставка перематывает ленту и ставит её на паузу.
+    pub fn load_tape(&mut self, data: &[u8]) -> Result<(), Error> {
+        let program = TapeProgram::parse(data).map_err(Error::Tape)?;
+        self.tape = Some(TapePlayer::new(program));
+        Ok(())
+    }
+
+    /// Запускает воспроизведение ленты с текущей позиции.
+    pub fn tape_play(&mut self) {
+        let now = self.cpu.tstates;
+        if let Some(tape) = self.tape.as_mut() {
+            tape.play(now);
+        }
+    }
+
+    /// Останавливает ленту в текущей позиции, сохраняя остаток события.
+    pub fn tape_stop(&mut self) {
+        let now = self.cpu.tstates;
+        if let Some(tape) = self.tape.as_mut() {
+            tape.stop(now);
+        }
+    }
+
+    /// Перематывает ленту в начало и ставит на паузу.
+    pub fn tape_rewind(&mut self) {
+        if let Some(tape) = self.tape.as_mut() {
+            tape.rewind();
+        }
+    }
+
+    /// Вставлена ли лента.
+    pub fn has_tape(&self) -> bool {
+        self.tape.is_some()
+    }
+
+    /// Идёт ли воспроизведение ленты.
+    pub fn tape_playing(&self) -> bool {
+        self.tape.as_ref().is_some_and(TapePlayer::is_playing)
     }
 
     /// Выполняет инструкции до завершения текущего кадра.
@@ -107,19 +162,24 @@ impl Machine {
             memory,
             keyboard,
             kempston,
-            ear_level,
+            tape,
             ..
         } = self;
-        let mut bus = MachineBus {
-            ula,
-            memory,
-            audio,
-            keyboard: &*keyboard,
-            kempston: *kempston,
-            ear_level: *ear_level,
-        };
-        cpu.step(&mut bus);
+        {
+            let mut bus = MachineBus {
+                ula,
+                memory,
+                audio,
+                keyboard: &*keyboard,
+                kempston: *kempston,
+                tape: &mut *tape,
+            };
+            cpu.step(&mut bus);
+        }
         ula.advance_to(cpu.tstates, memory, audio);
+        if let Some(tape) = tape.as_mut() {
+            tape.advance_to(cpu.tstates);
+        }
     }
 
     /// Последний завершённый кадр (448×312 пикселей в формате `0x00RRGGBB`).
@@ -175,7 +235,7 @@ struct MachineBus<'a> {
     audio: &'a mut Audio,
     keyboard: &'a Keyboard,
     kempston: JoystickState,
-    ear_level: bool,
+    tape: &'a mut Option<TapePlayer>,
 }
 
 /// Рассчитывает ожидания I/O-цикла 48K и такт записи `write_t`.
@@ -247,9 +307,13 @@ impl Bus for MachineBus<'_> {
         let (wait, _write_t) = io_cycle(t, port);
         let sample_t = t + 3 + u64::from(wait);
         self.ula.advance_to(sample_t, self.memory, self.audio);
+        let ear = self
+            .tape
+            .as_mut()
+            .is_some_and(|tape| tape.level_at(sample_t));
         let value = if port.is_multiple_of(2) {
             0xA0 | self.keyboard.read((port >> 8) as u8)
-                | if self.ear_level || self.ula.beeper_high() {
+                | if ear || self.ula.beeper_high() {
                     0x40
                 } else {
                     0
@@ -290,7 +354,7 @@ impl Machine {
             audio: &mut self.audio,
             keyboard: &self.keyboard,
             kempston: self.kempston,
-            ear_level: self.ear_level,
+            tape: &mut self.tape,
         }
     }
 
@@ -474,5 +538,94 @@ mod tests {
             let mut bus = m.bus();
             assert_eq!(bus.io_write(14_335, 0x40FE, 0x02), 6);
         }
+    }
+
+    fn tzx_tone(pulse_len: u16, count: u16) -> Vec<u8> {
+        let mut tzx = b"ZXTape!\x1A".to_vec();
+        tzx.extend_from_slice(&[1, 20]);
+        tzx.push(0x12);
+        tzx.extend_from_slice(&pulse_len.to_le_bytes());
+        tzx.extend_from_slice(&count.to_le_bytes());
+        tzx
+    }
+
+    #[test]
+    fn ear_bit_uses_tape_level_at_sampled_tick() {
+        // TZX 0x12: pulse_len=100, count=4 -> 4 импульса по 100 T.
+        let tzx = tzx_tone(100, 4);
+        let mut m = Machine::new(&[0u8; 0x4000], Config::default()).unwrap();
+        m.load_tape(&tzx).unwrap();
+        assert!(m.has_tape() && !m.tape_playing());
+        // На t<14335 wait=0; io_read(t, 0x00FE) снимает значение в sample_t=t+3.
+        m.tape_play(); // tstates == 0, первый импульс high [0,100)
+        {
+            let mut bus = m.bus();
+            assert_eq!(bus.io_read(0, 0x00FE).0 & 0x40, 0x40); // sample 3 -> high
+            assert_eq!(bus.io_read(97, 0x00FE).0 & 0x40, 0x00); // sample 100 -> low
+            assert_eq!(bus.io_read(197, 0x00FE).0 & 0x40, 0x40); // sample 200 -> high
+            assert_eq!(bus.io_read(397, 0x00FE).0 & 0x40, 0x00); // sample 400 -> конец, low
+        }
+        assert!(!m.tape_playing());
+    }
+
+    #[test]
+    fn load_tape_error_is_atomic_and_reset_rewinds_pause() {
+        // 1000 импульсов по 100 T = 100_000 T > одного кадра.
+        let tzx = tzx_tone(100, 1000);
+        let mut m = Machine::new(&[0u8; 0x4000], Config::default()).unwrap();
+        m.load_tape(&tzx).unwrap();
+        m.tape_play();
+        m.run_frame();
+        assert!(m.tape_playing());
+
+        let err = m.load_tape(&[0x01]).unwrap_err();
+        assert_eq!(err, Error::Tape(crate::TapeError::Truncated { offset: 1 }));
+        assert!(err.to_string().contains('1'));
+        assert!(std::error::Error::source(&err).is_some());
+        assert!(m.has_tape());
+        assert!(m.tape_playing());
+
+        m.reset();
+        assert!(m.has_tape());
+        assert!(!m.tape_playing());
+        assert_eq!(m.tstates(), 0);
+        {
+            let mut bus = m.bus();
+            assert_eq!(bus.io_read(0, 0x00FE).0 & 0x40, 0x00);
+        }
+        // Лента перемотана: после play первый импульс снова high в выборке t=3.
+        m.tape_play();
+        {
+            let mut bus = m.bus();
+            assert_eq!(bus.io_read(0, 0x00FE).0 & 0x40, 0x40);
+        }
+    }
+
+    #[test]
+    fn transport_methods_without_tape_are_noops() {
+        let mut m = Machine::new(&[0u8; 0x4000], Config::default()).unwrap();
+        assert!(!m.has_tape());
+        m.tape_play();
+        m.tape_stop();
+        m.tape_rewind();
+        assert!(!m.has_tape());
+        assert!(!m.tape_playing());
+    }
+
+    #[test]
+    fn tape_stop_and_rewind_drive_transport() {
+        let tzx = tzx_tone(100, 1000);
+        let mut m = Machine::new(&[0u8; 0x4000], Config::default()).unwrap();
+        m.load_tape(&tzx).unwrap();
+        m.tape_play();
+        m.step_instruction();
+        assert!(m.tape_playing());
+        m.tape_stop();
+        assert!(!m.tape_playing());
+        m.tape_play();
+        assert!(m.tape_playing());
+        m.tape_rewind();
+        assert!(!m.tape_playing());
+        assert!(m.has_tape());
     }
 }
