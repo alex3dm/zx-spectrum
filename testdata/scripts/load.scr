@@ -1,0 +1,30 @@
+# Cold boot waits ~300 frames, then types LOAD "" + Enter.
+# On real 48K BASIC, J enters the LOAD keyword; quote requires SymbolShift+P twice.
+300 J down
+304 J up
+308 SymbolShift down
+308 P down
+312 P up
+316 P down
+320 P up
+324 SymbolShift up
+324 Enter down
+328 Enter up
+# Use with --tape-play-frame 380: the real 48K ROM starts loading from tape
+# automatically (no "any key" prompt); pressing Space would BREAK the load.
+# z80memptr prints a screenful, then waits at the ROM "scroll?" prompt;
+# Enter continues printing. These frames match the verified z80memptr run.
+6890 Enter down
+6894 Enter up
+9118 Enter down
+9122 Enter up
+10266 Enter down
+10270 Enter up
+11574 Enter down
+11578 Enter up
+12552 Enter down
+12556 Enter up
+12940 Enter down
+12944 Enter up
+13138 Enter down
+13142 Enter up
