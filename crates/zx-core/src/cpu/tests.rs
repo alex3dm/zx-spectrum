@@ -2943,10 +2943,10 @@ fn ldd_lddr_ldir_flags_wz_and_wrap() {
     cpu.b = 0;
     cpu.c = 2;
     cpu.step(&mut bus);
-    // byte=0x02 -> sum=0x02: Y=1, X=0, PV=1 -> F=0x24; повтор: 21 T, pc=0x8000, WZ=0x8001
+    // byte=0x02 -> sum=0x02: Y=1, PV=1; повтор: X/Y из PC=0x8000 (0), 21 T, pc=0x8000, WZ=0x8001
     assert_eq!(
         (cpu.pc, cpu.tstates, cpu.c, cpu.f, cpu.wz, cpu.r),
-        (0x8000, 21, 1, FLAG_Y | FLAG_PV, 0x8001, 2)
+        (0x8000, 21, 1, FLAG_PV, 0x8001, 2)
     );
     cpu.step(&mut bus);
     // byte=0x0A -> sum=0x0A: Y=1, X=1, PV=0 -> F=0x28; финал: 16 T, pc=0x8002, WZ без изменений
@@ -3245,13 +3245,15 @@ fn ind_indr_semantics_flags_repeat_and_wz() {
     cpu.h = 0x40;
     cpu.l = 1;
     cpu.step(&mut bus);
-    // итерация 1: val=0x02, B'=1: нет переноса; PV parity((0xFD+2=0xFF)&7=7 ^ 1 = 6)=even -> PV; F=0x04
+    // итерация 1: val=0x02, B'=1: C-1=0xFD+2=0xFF (hcf=0); repeat p=(7^1)=6,
+    // PV=parity(6^(B'&7=1)=7)=odd -> 0; остальные флаги 0 -> F=0
     assert_eq!(
         (cpu.pc, cpu.tstates, cpu.b, cpu.l, cpu.f, cpu.wz, cpu.r),
-        (0x8000, 21, 1, 0, FLAG_PV, 0x8001, 2)
+        (0x8000, 21, 1, 0, 0, 0x8001, 2)
     );
     cpu.step(&mut bus);
-    // итерация 2: val=0x00, B'=0: нет переноса; PV parity(5 ^ 0 = 5)=odd -> 0; B'=0 -> Z; F=0x44
+    // итерация 2: val=0x00, B'=0: C-1=0xFD, sum=0xFD (hcf=0); PV=parity(5^0=5)=even -> PV;
+    // B'=0 -> Z; F=0x44
     assert_eq!(
         (cpu.pc, cpu.tstates, cpu.b, cpu.l, cpu.f, cpu.wz, cpu.r),
         (0x8002, 37, 0, 0xFF, FLAG_Z | FLAG_PV, 0x01FD, 4)
@@ -3272,8 +3274,8 @@ fn ind_indr_semantics_flags_repeat_and_wz() {
 
 #[test]
 fn outi_outd_otir_otdr_semantics_flags_and_wz() {
-    // OUTI (ED A3): [HL=0x4000]=0x80 -> порт BC=0x817F (B до декремента), B'=0x80, HL=0x4001;
-    // C+1=0x80 +0x80 -> перенос H|C; S (B'.7), N (val.7), PV parity(0^0x80)=odd -> 0; F=0x93;
+    // OUTI (ED A3): [HL=0x4000]=0x80 -> порт BC=0x817F (B до декремента), B'=0x80, HL=0x4001 (new L=1);
+    // base=new L=1 +0x80=0x81 без переноса; S (B'.7), N (val.7), PV=parity(1^0x80=0x81)=even -> PV; F=0x86;
     // WZ=BC_after+1=0x807F+1=0x8080; Read t=9, Out t=12; 16 T.
     let mut bus = TestBus::new();
     bus.mem[0x8000..0x8002].copy_from_slice(&[0xED, 0xA3]);
@@ -3305,7 +3307,7 @@ fn outi_outd_otir_otdr_semantics_flags_and_wz() {
             0x7F,
             0x40,
             1,
-            FLAG_S | FLAG_H | FLAG_N | FLAG_C,
+            FLAG_S | FLAG_N | FLAG_PV,
             16,
             0x8080,
             true,
@@ -3327,8 +3329,8 @@ fn outi_outd_otir_otdr_semantics_flags_and_wz() {
         (4, 9, Kind::Read, 0x4000, 0x80, 12, Kind::Out, 0x817F, 0x80)
     );
 
-    // OUTD (ED AB): [HL=0x4000]=0xFF, B=0x09,C=0x01 -> B'=0x08, HL=0x3FFF;
-    // C-1=0 +0xFF без переноса; B'=0x08 -> X, N (val.7), PV parity(7^8=15 pop4 even) -> PV; F=0x0E;
+    // OUTD (ED AB): [HL=0x4000]=0xFF, B=0x09,C=0x01 -> B'=0x08, HL=0x3FFF (new L=0xFF);
+    // base=new L=0xFF +0xFF=0x1FE -> H|C; B'=0x08 -> X, N (val.7), PV=parity(6^8=14)=odd -> 0; F=0x1B;
     // WZ=BC_after-1=0x0801-1=0x0800.
     let mut bus = TestBus::new();
     bus.mem[0x8000..0x8002].copy_from_slice(&[0xED, 0xAB]);
@@ -3343,7 +3345,15 @@ fn outi_outd_otir_otdr_semantics_flags_and_wz() {
     cpu.step(&mut bus);
     assert_eq!(
         (cpu.pc, cpu.b, cpu.h, cpu.l, cpu.f, cpu.tstates, cpu.wz),
-        (0x8002, 8, 0x3F, 0xFF, FLAG_X | FLAG_PV | FLAG_N, 16, 0x0800)
+        (
+            0x8002,
+            8,
+            0x3F,
+            0xFF,
+            FLAG_H | FLAG_C | FLAG_X | FLAG_N,
+            16,
+            0x0800
+        )
     );
     assert_eq!(
         (
@@ -3371,13 +3381,15 @@ fn outi_outd_otir_otdr_semantics_flags_and_wz() {
     cpu.h = 0x40;
     cpu.l = 1;
     cpu.step(&mut bus);
-    // val=0x11, B'=1: C-1=0xFD+0x11=0x10E перенос; SZYX=0; N=0; PV parity(6^1=7 odd)=0 -> F=H|C=0x11
+    // val=0x11, B'=1: new L=0; sum=0x11 (hcf=0); repeat p=(1^1)=0, p^(B'&7=1)=1 odd -> PV=0;
+    // N=0; F=0
     assert_eq!(
         (cpu.pc, cpu.tstates, cpu.b, cpu.l, cpu.f, cpu.wz, cpu.r),
-        (0x8000, 21, 1, 0, FLAG_H | FLAG_C, 0x8001, 2)
+        (0x8000, 21, 1, 0, 0, 0x8001, 2)
     );
     cpu.step(&mut bus);
-    // val=0x22, B'=0: 0xFD+0x22=0x11F перенос; Z; N=0; PV parity(7^0=7 odd)=0 -> F=Z|H|C=0x51
+    // val=0x22, B'=0: new L=0xFF; sum=0xFF+0x22=0x121 hcf -> H|C; Z; N=0;
+    // PV=parity(1^0)=odd -> 0 -> F=Z|H|C=0x51
     assert_eq!(
         (cpu.pc, cpu.tstates, cpu.b, cpu.l, cpu.f, cpu.wz, cpu.r),
         (0x8002, 37, 0, 0xFF, FLAG_Z | FLAG_H | FLAG_C, 0x00FD, 4)
@@ -3409,9 +3421,9 @@ fn block_io_flags_gimeno_vectors() {
         (0xA2, 0x11, 0xFE, 0x02, 0x15), // INI: C+1=0xFF +2 -> перенос; PV=parity(1^0x10)=even; B'=0x10
         (0xA2, 0x01, 0xFF, 0xFF, 0x42), // INI: C+1 wraps 0 -> нет переноса; B'=0 -> Z; N=val.7; PV=parity(7)=odd
         (0xAA, 0x02, 0x00, 0x02, 0x15), // IND: C-1=0xFF +2 -> перенос; PV=parity(1^1)=even; B'=1
-        (0xA3, 0x81, 0x7F, 0x80, 0x93), // OUTI: C+1=0x80 +0x80 перенос; B'=0x80 -> S; N; PV=parity(0x80)=odd
-        (0xAB, 0x09, 0x01, 0xFF, 0x0E), // OUTD: C-1=0 +0xFF без переноса; B'=0x08 -> X; N; PV=parity(0x0F)=even
-        (0xAB, 0x31, 0x11, 0x00, 0x24), // OUTD: C-1=0x10 +0; B'=0x30 -> Y; PV=parity(0x30)=even
+        (0xA3, 0x81, 0x7F, 0x80, 0x86), // OUTI: new L=1 +0x80=0x81 без переноса; B'=0x80 -> S; N; PV=parity(1^0x80)=even
+        (0xAB, 0x09, 0x01, 0xFF, 0x1B), // OUTD: new L=0xFF +0xFF=0x1FE перенос; B'=0x08 -> X; N; PV=parity(6^8)=odd
+        (0xAB, 0x31, 0x11, 0x00, 0x20), // OUTD: new L=0xFF +0=0xFF; B'=0x30 -> Y; PV=parity(7^0x30)=odd
     ];
     for (idx, &(op, b, c, val, exp_f)) in cases.iter().enumerate() {
         let mut bus = TestBus::new();
@@ -3473,6 +3485,174 @@ fn block_io_flags_gimeno_vectors() {
             );
         }
     }
+}
+
+#[test]
+fn outi_outd_flags_use_new_l() {
+    // OUTI (ED A3): B=0x10,C=0x7F,HL=0x4000,[HL]=0x90 -> B'=0x0F, HL=0x4001 (new L=1);
+    // base=new L=1, sum=0x91 (no H/C), p=(1^0x0F)=14 parity odd -> PV=0; X из B' (0x08), N (val.7) ->
+    // F = FLAG_X | FLAG_N = 0x0A (старая C+1 формула дала бы H|C).
+    let mut bus = TestBus::new();
+    bus.mem[..2].copy_from_slice(&[0xED, 0xA3]);
+    bus.mem[0x4000] = 0x90;
+    let mut cpu = Cpu::new();
+    cpu.b = 0x10;
+    cpu.c = 0x7F;
+    cpu.h = 0x40;
+    cpu.l = 0;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (cpu.b, cpu.c, cpu.h, cpu.l, cpu.f, cpu.tstates, cpu.pc),
+        (0x0F, 0x7F, 0x40, 0x01, FLAG_X | FLAG_N, 16, 2)
+    );
+
+    // OUTD (ED AB): B=0x08,C=0x7F,HL=0x4000,[HL]=0x01 -> B'=0x07, new L=0xFF;
+    // sum=0x100 -> H|C; F = FLAG_H | FLAG_C = 0x11 (старая C-1 формула без переноса).
+    let mut bus = TestBus::new();
+    bus.mem[..2].copy_from_slice(&[0xED, 0xAB]);
+    bus.mem[0x4000] = 0x01;
+    let mut cpu = Cpu::new();
+    cpu.b = 0x08;
+    cpu.c = 0x7F;
+    cpu.h = 0x40;
+    cpu.l = 0;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (cpu.b, cpu.c, cpu.h, cpu.l, cpu.f, cpu.tstates, cpu.pc),
+        (0x07, 0x7F, 0x3F, 0xFF, FLAG_H | FLAG_C, 16, 2)
+    );
+}
+
+#[test]
+fn repeat_cycle_sets_xy_from_start_pc_and_banks_h_pv() {
+    // OTIR (ED B3) в PC=0x2800 (bits13/11 = 1/1 -> Y|X=0x28), B=2,C=0,HL=0x4000,[HL]=0x80:
+    // new B'=1, new L=1, sum=0x81 (hcf=0), p=(1^1)=0; PV=parity(p^(B'&7=1))=odd -> 0;
+    // N=1; S/Z=0; F = Y|X|N = 0x2A; PC после шага снова 0x2800, tstates=21.
+    let mut bus = TestBus::new();
+    bus.mem[0x2800..0x2802].copy_from_slice(&[0xED, 0xB3]);
+    bus.mem[0x4000] = 0x80;
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x2800;
+    cpu.b = 2;
+    cpu.c = 0;
+    cpu.h = 0x40;
+    cpu.l = 0;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (cpu.pc, cpu.tstates, cpu.b, cpu.l, cpu.f),
+        (0x2800, 21, 1, 1, FLAG_Y | FLAG_X | FLAG_N)
+    );
+
+    // Тот же OTIR в PC=0x8000 (X/Y=0), B=2,C=0,HL=0x3FFE,[HL]=0x80 ->
+    // new L=0xFF, sum=0x17F (hcf=1), B'=1 low nibble !=0 -> H=0, C=1, N=1,
+    // p=(7^1)=6 parity even -> PV=1; F = C|N|PV = 0x07.
+    let mut bus = TestBus::new();
+    bus.mem[0x8000..0x8002].copy_from_slice(&[0xED, 0xB3]);
+    bus.mem[0x3FFE] = 0x80;
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x8000;
+    cpu.b = 2;
+    cpu.c = 0;
+    cpu.h = 0x3F;
+    cpu.l = 0xFE;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (cpu.pc, cpu.tstates, cpu.b, cpu.l, cpu.f),
+        (0x8000, 21, 1, 0xFF, FLAG_C | FLAG_N | FLAG_PV)
+    );
+
+    // INIR (ED B2): PC=0x8000, B=2,C=0xFE (C+1=0xFF), [port]=0x01 -> sum=0x100 hcf, B'=1,
+    // value.7=0 -> N=0; B' low nibble !=0xF -> H=0, C=1; p=(0^1)=1, (B'+1)&7=2,
+    // p^2=3 (2 единицы) -> PV=1; F = C|PV = 0x05.
+    let mut bus = TestBus::new();
+    bus.mem[0x8000..0x8002].copy_from_slice(&[0xED, 0xB2]);
+    bus.io_in[0x02FE] = 0x01;
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x8000;
+    cpu.b = 2;
+    cpu.c = 0xFE;
+    cpu.h = 0x40;
+    cpu.l = 0;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (cpu.pc, cpu.tstates, cpu.b, cpu.l, cpu.f),
+        (0x8000, 21, 1, 1, FLAG_C | FLAG_PV)
+    );
+
+    // INIR, hcf=0 branch с PV=1: PC=0x8000, B=2,C=0, [0x0200]=0x02 -> sum=3, B'=1,
+    // p=(3^1)=2, p^(B'&7=1)=3 (2 единицы) -> PV=1; F=PV=0x04.
+    let mut bus = TestBus::new();
+    bus.mem[0x8000..0x8002].copy_from_slice(&[0xED, 0xB2]);
+    bus.io_in[0x0200] = 0x02;
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x8000;
+    cpu.b = 2;
+    cpu.c = 0;
+    cpu.h = 0x40;
+    cpu.l = 0;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (cpu.pc, cpu.tstates, cpu.b, cpu.l, cpu.f),
+        (0x8000, 21, 1, 1, FLAG_PV)
+    );
+
+    // INIR, hcf=1, value.7=0, H-ветка: PC=0x8000, B=0x10,C=0xFE, [0x10FE]=0x7F ->
+    // C+1=0xFF, sum=0x17E, B'=0x0F (low nibble 0xF -> H), C=1; p=(6^0x0F)=9,
+    // (B'+1)&7=0, parity(9)=even -> PV; F = H|C|PV = 0x15.
+    let mut bus = TestBus::new();
+    bus.mem[0x8000..0x8002].copy_from_slice(&[0xED, 0xB2]);
+    bus.io_in[0x10FE] = 0x7F;
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x8000;
+    cpu.b = 0x10;
+    cpu.c = 0xFE;
+    cpu.h = 0x40;
+    cpu.l = 0;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (cpu.pc, cpu.tstates, cpu.b, cpu.l, cpu.f),
+        (0x8000, 21, 0x0F, 1, FLAG_H | FLAG_C | FLAG_PV)
+    );
+}
+
+#[test]
+fn ldir_cpir_repeat_rewrites_xy_from_start_pc() {
+    // LDIR (ED B0) с PC=0x2800, BC=2 -> после шага PC=0x2800, tstates=21; X/Y = 0x28;
+    let mut bus = TestBus::new();
+    bus.mem[0x2800..0x2802].copy_from_slice(&[0xED, 0xB0]);
+    bus.mem[0x4000] = 0x00;
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x2800;
+    cpu.h = 0x40;
+    cpu.l = 0;
+    cpu.d = 0x50;
+    cpu.e = 0;
+    cpu.b = 0;
+    cpu.c = 2;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (cpu.pc, cpu.tstates, cpu.c, cpu.f & (FLAG_X | FLAG_Y)),
+        (0x2800, 21, 1, FLAG_X | FLAG_Y)
+    );
+    assert_eq!(cpu.f, FLAG_X | FLAG_Y | FLAG_PV);
+
+    // CPIR (ED B1) с A != (HL), BC=2 -> X/Y = 0x28.
+    let mut bus = TestBus::new();
+    bus.mem[0x2800..0x2802].copy_from_slice(&[0xED, 0xB1]);
+    bus.mem[0x4000] = 0x20;
+    let mut cpu = Cpu::new();
+    cpu.pc = 0x2800;
+    cpu.a = 0x10;
+    cpu.h = 0x40;
+    cpu.l = 0;
+    cpu.b = 0;
+    cpu.c = 2;
+    cpu.step(&mut bus);
+    assert_eq!(
+        (cpu.pc, cpu.tstates, cpu.c, cpu.f & (FLAG_X | FLAG_Y)),
+        (0x2800, 21, 1, FLAG_X | FLAG_Y)
+    );
+    assert_eq!(cpu.f, FLAG_S | FLAG_N | FLAG_PV | FLAG_X | FLAG_Y);
 }
 
 #[test]

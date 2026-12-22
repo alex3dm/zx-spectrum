@@ -213,9 +213,15 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             let [h, l] = hl.wrapping_add(delta).to_be_bytes();
             cpu.h = h;
             cpu.l = l;
-            cpu.f = io_block_flags(cpu.c, val, new_b, !dec);
+            let base = if dec {
+                cpu.c.wrapping_sub(1)
+            } else {
+                cpu.c.wrapping_add(1)
+            };
+            cpu.f = io_block_flags(base, val, new_b);
             cpu.q = true;
             if block_repeat(cpu, repeat && new_b != 0) {
+                cpu.f = io_block_repeat_flags(cpu.pc, base, val, new_b);
                 cpu.wz = cpu.pc.wrapping_add(1);
             } else {
                 cpu.wz = bc_old.wrapping_add(delta);
@@ -237,10 +243,12 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             let [h, l] = hl.wrapping_add(delta).to_be_bytes();
             cpu.h = h;
             cpu.l = l;
-            cpu.f = io_block_flags(cpu.c, val, new_b, !dec);
+            let base = cpu.l;
+            cpu.f = io_block_flags(base, val, new_b);
             cpu.q = true;
             let bc_after = u16::from_be_bytes([new_b, cpu.c]);
             if block_repeat(cpu, repeat && new_b != 0) {
+                cpu.f = io_block_repeat_flags(cpu.pc, base, val, new_b);
                 cpu.wz = cpu.pc.wrapping_add(1);
             } else {
                 cpu.wz = bc_after.wrapping_add(delta);
@@ -321,16 +329,17 @@ fn adc_sbc16(a: u16, b: u16, carry: bool, sub: bool) -> (u16, u8) {
     (res, f)
 }
 
-/// Флаги блочного I/O (INI/IND/OUTI/OUTD): S,Z,Y,X из нового B; N — бит 7 значения;
-/// H=C — перенос от ((C+1) для inc или (C-1) для dec, 8 бит) + значение;
-/// P/V — формула Гимено (z80undoc3 §2.2.6) в свёрнутом виде: чётность ((sum & 7) ^ B').
-fn io_block_flags(c: u8, val: u8, new_b: u8, inc: bool) -> u8 {
-    let adj_c = if inc {
-        c.wrapping_add(1)
-    } else {
-        c.wrapping_sub(1)
-    };
-    let sum = u16::from(adj_c) + u16::from(val);
+/// Сумма `base + значение` для блочного I/O; перенос определяется как `sum > 0xFF`.
+fn io_block_sum(base: u8, val: u8) -> u16 {
+    u16::from(base) + u16::from(val)
+}
+
+/// Флаги одиночной итерации блочного I/O (INI/IND/INIR/INDR/OUTI/OUTD/OTIR/OTDR):
+/// S,Z,Y,X из нового B; N — бит 7 значения; H=C — перенос от `base + value`;
+/// P/V — чётность `(sum & 7) ^ B'`.
+/// Для IN* `base` = C+1/C-1; для OUT* `base` = новый L после HL±1.
+fn io_block_flags(base: u8, val: u8, new_b: u8) -> u8 {
+    let sum = io_block_sum(base, val);
     let mut f = new_b & (FLAG_S | FLAG_X | FLAG_Y);
     if new_b == 0 {
         f |= FLAG_Z;
@@ -347,12 +356,49 @@ fn io_block_flags(c: u8, val: u8, new_b: u8, inc: bool) -> u8 {
     f
 }
 
+/// Флаги повторной (21-T) итерации INIR/INDR/OTIR/OTDR по Banks (2018):
+/// X/Y из PC (адрес ED-префикса), S — только бит 7 нового B, Z=0, N — бит 7 значения;
+/// H/C/PV — по формуле Banks от `sum`, `new_b` и значения.
+fn io_block_repeat_flags(pc: u16, base: u8, val: u8, new_b: u8) -> u8 {
+    let sum = io_block_sum(base, val);
+    let hcf = sum > 0xFF;
+    let p = ((sum & 0x07) as u8) ^ new_b;
+    let mut f = (new_b & FLAG_S) | (((pc >> 8) as u8) & (FLAG_X | FLAG_Y));
+    if val & 0x80 != 0 {
+        f |= FLAG_N;
+    }
+    if hcf {
+        f |= FLAG_C;
+        if val & 0x80 != 0 {
+            if new_b & 0x0F == 0 {
+                f |= FLAG_H;
+            }
+            if alu::parity(p ^ (new_b.wrapping_sub(1) & 0x07)) {
+                f |= FLAG_PV;
+            }
+        } else {
+            if new_b & 0x0F == 0x0F {
+                f |= FLAG_H;
+            }
+            if alu::parity(p ^ (new_b.wrapping_add(1) & 0x07)) {
+                f |= FLAG_PV;
+            }
+        }
+    } else if alu::parity(p ^ (new_b & 0x07)) {
+        f |= FLAG_PV;
+    }
+    f
+}
+
 /// Завершает итерацию повторяемой блочной инструкции: если `again`, откатывает PC
-/// на ED-префикс и добавляет 5 T внутреннего цикла (итого 21 T за итерацию).
+/// на ED-префикс, добавляет 5 T внутреннего цикла (итого 21 T за итерацию) и
+/// переписывает Y/X из битов 13/11 стартового PC (Banks 2018). Для I/O-повторов
+/// вызывающий код дополнительно заменяет флаги на `io_block_repeat_flags`.
 fn block_repeat(cpu: &mut Cpu, again: bool) -> bool {
     if again {
         cpu.pc = cpu.pc.wrapping_sub(2);
         cpu.internal(5);
+        cpu.f = (cpu.f & !(FLAG_X | FLAG_Y)) | (((cpu.pc >> 8) as u8) & (FLAG_X | FLAG_Y));
     }
     again
 }
