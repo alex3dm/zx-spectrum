@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "zx-app"
+version = "0.1.0"
+dependencies = [
+ "zx-core",
+]
+
+[[package]]
 name = "zx-cli"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,241 @@
+/// Ширина кадра ZX Spectrum в пикселях.
+pub const FRAME_WIDTH: usize = 448;
+/// Высота кадра ZX Spectrum в пикселях.
+pub const FRAME_HEIGHT: usize = 312;
+/// Число пикселей в кадре.
+pub const FRAME_PIXELS: usize = FRAME_WIDTH * FRAME_HEIGHT;
+
+/// Ошибка масштабирования кадра.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleError {
+    /// Нулевой размер окна.
+    ZeroSize,
+    /// Неверная длина исходного кадра.
+    BadSourceLength {
+        /// Фактическая длина среза.
+        got: usize,
+    },
+    /// Неверная длина буфера назначения.
+    BadTargetLength {
+        /// Ожидаемая длина буфера.
+        expected: usize,
+        /// Фактическая длина буфера.
+        got: usize,
+    },
+}
+
+/// Рисует кадр 448×312 из `src` в буфер `dst` размера `width`×`height`
+/// целочисленным nearest-neighbor масштабом с центрированием и чёрным фоном.
+pub fn scale_frame(
+    src: &[u32],
+    dst: &mut [u32],
+    width: usize,
+    height: usize,
+) -> Result<(), ScaleError> {
+    if width == 0 || height == 0 {
+        return Err(ScaleError::ZeroSize);
+    }
+    if src.len() != FRAME_PIXELS {
+        return Err(ScaleError::BadSourceLength { got: src.len() });
+    }
+    let expected = width
+        .checked_mul(height)
+        .ok_or(ScaleError::BadTargetLength {
+            expected: usize::MAX,
+            got: dst.len(),
+        })?;
+    if dst.len() != expected {
+        return Err(ScaleError::BadTargetLength {
+            expected,
+            got: dst.len(),
+        });
+    }
+
+    dst.fill(0);
+
+    let scale = (width / FRAME_WIDTH).min(height / FRAME_HEIGHT).max(1);
+    let scaled_width = FRAME_WIDTH * scale;
+    let scaled_height = FRAME_HEIGHT * scale;
+    let ox = width.saturating_sub(scaled_width) / 2;
+    let oy = height.saturating_sub(scaled_height) / 2;
+
+    for sy in 0..FRAME_HEIGHT {
+        let dy_start = oy + sy * scale;
+        if dy_start >= height {
+            break;
+        }
+        let dy_end = dy_start.saturating_add(scale).min(height);
+        for sx in 0..FRAME_WIDTH {
+            let dx_start = ox + sx * scale;
+            if dx_start >= width {
+                break;
+            }
+            let dx_end = dx_start.saturating_add(scale).min(width);
+            let color = src[sy * FRAME_WIDTH + sx];
+            for dy in dy_start..dy_end {
+                let row = dy * width;
+                for dx in dx_start..dx_end {
+                    dst[row + dx] = color;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn src_pattern() -> Vec<u32> {
+        (0..FRAME_PIXELS).map(|i| i as u32).collect()
+    }
+
+    fn dst_index(x: usize, y: usize, width: usize) -> usize {
+        y * width + x
+    }
+
+    #[test]
+    fn identity_scale_frame() {
+        assert_eq!(FRAME_WIDTH, 448);
+        assert_eq!(FRAME_HEIGHT, 312);
+        assert_eq!(FRAME_PIXELS, 139_776);
+
+        let src = src_pattern();
+        let mut dst = vec![0xFFFF_FFFF; FRAME_PIXELS];
+
+        assert_eq!(
+            scale_frame(&src, &mut dst, FRAME_WIDTH, FRAME_HEIGHT),
+            Ok(())
+        );
+        assert_eq!(dst, src);
+    }
+
+    #[test]
+    fn double_scale_and_letterbox_even_odd_sizes() {
+        let src = src_pattern();
+        let last = src[FRAME_PIXELS - 1];
+
+        // 896x624: ровно 2x, без полей.
+        let mut dst = vec![0xFFFF_FFFF; 896 * 624];
+        assert_eq!(scale_frame(&src, &mut dst, 896, 624), Ok(()));
+        assert_eq!(dst[dst_index(0, 0, 896)], src[0]);
+        assert_eq!(dst[dst_index(1, 1, 896)], src[0]);
+        assert_eq!(dst[dst_index(2, 0, 896)], src[1]);
+        assert_eq!(dst[dst_index(895, 623, 896)], last);
+
+        // 1000x700: scale 2, поля ox=52, oy=38.
+        let mut dst = vec![0xFFFF_FFFF; 1000 * 700];
+        assert_eq!(scale_frame(&src, &mut dst, 1000, 700), Ok(()));
+        assert_eq!(dst[dst_index(52, 38, 1000)], src[0]);
+        assert_eq!(dst[dst_index(51, 37, 1000)], 0);
+        assert_eq!(dst[dst_index(52 + 895, 38 + 623, 1000)], last);
+        assert_eq!(dst[dst_index(52 + 896, 38, 1000)], 0);
+        assert_eq!(dst[dst_index(52, 38 + 624, 1000)], 0);
+
+        // 1366x768: scale 2, поля ox=235, oy=72.
+        let mut dst = vec![0xFFFF_FFFF; 1366 * 768];
+        assert_eq!(scale_frame(&src, &mut dst, 1366, 768), Ok(()));
+        assert_eq!(dst[dst_index(235, 72, 1366)], src[0]);
+        assert_eq!(dst[dst_index(234, 71, 1366)], 0);
+        assert_eq!(dst[dst_index(235 + 895, 72 + 623, 1366)], last);
+        assert_eq!(dst[dst_index(235 + 896, 72, 1366)], 0);
+    }
+
+    #[test]
+    fn tiny_window_crops_without_panic() {
+        let src = src_pattern();
+        let (width, height) = (300, 200);
+        let mut dst = vec![0xFFFF_FFFF; width * height];
+
+        assert_eq!(scale_frame(&src, &mut dst, width, height), Ok(()));
+        for y in 0..height {
+            for x in 0..width {
+                assert_eq!(
+                    dst[dst_index(x, y, width)],
+                    src[dst_index(x, y, FRAME_WIDTH)]
+                );
+            }
+        }
+
+        // Совсем маленькое окно: виден только левый верхний пиксель.
+        let mut tiny = vec![0xFFFF_FFFF; 1];
+        assert_eq!(scale_frame(&src, &mut tiny, 1, 1), Ok(()));
+        assert_eq!(tiny, vec![src[0]]);
+    }
+
+    #[test]
+    fn errors_on_zero_or_wrong_lengths() {
+        let src = src_pattern();
+        let mut dst = vec![0; FRAME_PIXELS];
+        let empty_src: [u32; 0] = [];
+        let mut empty_dst: [u32; 0] = [];
+
+        // Нулевой размер проверяется раньше длин (даже при пустых срезах).
+        assert_eq!(
+            scale_frame(&empty_src, &mut empty_dst, 0, 0x100),
+            Err(ScaleError::ZeroSize)
+        );
+        assert_eq!(
+            scale_frame(&empty_src, &mut empty_dst, 448, 0),
+            Err(ScaleError::ZeroSize)
+        );
+        assert_eq!(
+            scale_frame(&empty_src, &mut empty_dst, 0, 0),
+            Err(ScaleError::ZeroSize)
+        );
+
+        // Неверная длина источника.
+        assert_eq!(
+            scale_frame(
+                &src[..FRAME_PIXELS - 1],
+                &mut dst,
+                FRAME_WIDTH,
+                FRAME_HEIGHT
+            ),
+            Err(ScaleError::BadSourceLength {
+                got: FRAME_PIXELS - 1
+            })
+        );
+        assert_eq!(
+            scale_frame(&src[..100], &mut dst, FRAME_WIDTH, FRAME_HEIGHT),
+            Err(ScaleError::BadSourceLength { got: 100 })
+        );
+
+        // Неверная длина буфера назначения.
+        let mut small_dst = vec![0u32; 100];
+        assert_eq!(
+            scale_frame(&src, &mut small_dst, 896, 624),
+            Err(ScaleError::BadTargetLength {
+                expected: 896 * 624,
+                got: 100
+            })
+        );
+        assert_eq!(
+            scale_frame(&src, &mut small_dst, 300, 200),
+            Err(ScaleError::BadTargetLength {
+                expected: 300 * 200,
+                got: 100
+            })
+        );
+
+        // Переполнение width * height.
+        assert_eq!(
+            scale_frame(&src, &mut empty_dst, usize::MAX, 2),
+            Err(ScaleError::BadTargetLength {
+                expected: usize::MAX,
+                got: 0
+            })
+        );
+
+        // Цвет 0x00RRGGBB переносится без изменений.
+        let solid = vec![0xD7D7D7; FRAME_PIXELS];
+        let mut out = vec![0u32; FRAME_PIXELS];
+        assert_eq!(
+            scale_frame(&solid, &mut out, FRAME_WIDTH, FRAME_HEIGHT),
+            Ok(())
+        );
+        assert!(out.iter().all(|&pixel| pixel == 0xD7D7D7));
+    }
+}
