@@ -184,7 +184,7 @@ impl App {
                     size.width as usize,
                     size.height as usize,
                 ) {
-                    eprintln!("ошибка отрисовки кадра: {err:?}");
+                    eprintln!("ошибка отрисовки кадра: {err}");
                     return;
                 }
                 if let Err(err) = buffer.present() {
@@ -256,7 +256,9 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    let actions = self.input.handle_key(code, event.state, self.modifiers);
+                    let actions =
+                        self.input
+                            .handle_key(code, event.state, self.modifiers, event.repeat);
                     self.apply_actions(actions);
                 }
             }
@@ -269,7 +271,6 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 let actions = self.input.focus_lost();
                 self.apply_actions(actions);
-                self.sync_title();
             }
             _ => {}
         }
@@ -292,6 +293,8 @@ impl ApplicationHandler for App {
                     let _ = output.buffer().push_mono(&self.scratch);
                 }
                 self.scratch.clear();
+                // Лента может остановиться сама в конце, без ввода пользователя.
+                self.sync_title();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }

@@ -24,6 +24,28 @@ pub enum ScaleError {
     },
 }
 
+impl std::fmt::Display for ScaleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroSize => write!(f, "нулевой размер окна"),
+            Self::BadSourceLength { got } => {
+                write!(
+                    f,
+                    "некорректная длина исходного кадра: ожидается {FRAME_PIXELS}, получено {got}"
+                )
+            }
+            Self::BadTargetLength { expected, got } => {
+                write!(
+                    f,
+                    "некорректная длина буфера назначения: ожидается {expected}, получено {got}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ScaleError {}
+
 /// Рисует кадр 448×312 из `src` в буфер `dst` размера `width`×`height`
 /// целочисленным nearest-neighbor масштабом с центрированием и чёрным фоном.
 pub fn scale_frame(
@@ -227,6 +249,21 @@ mod tests {
                 expected: usize::MAX,
                 got: 0
             })
+        );
+
+        assert_eq!(ScaleError::ZeroSize.to_string(), "нулевой размер окна");
+        assert!(
+            ScaleError::BadSourceLength { got: 7 }
+                .to_string()
+                .contains("139776")
+        );
+        assert!(
+            ScaleError::BadTargetLength {
+                expected: 10,
+                got: 3
+            }
+            .to_string()
+            .contains("ожидается 10, получено 3")
         );
 
         // Цвет 0x00RRGGBB переносится без изменений.

@@ -166,8 +166,7 @@ fn map_key(code: KeyCode) -> Binding {
     }
 }
 
-/// Состояние ввода: активные физические клавиши, счётчики Spectrum/Kempston,
-/// турбо и проглоченные hotkey-сочетания.
+/// Состояние ввода: активные обычные клавиши, счётчики Spectrum/Kempston и турбо.
 #[derive(Debug)]
 pub struct InputState {
     active: HashMap<KeyCode, Binding>,
@@ -196,19 +195,28 @@ impl InputState {
     }
 
     /// Обрабатывает событие клавиши и возвращает действия на переходах состояния.
+    ///
+    /// `repeat == true` помечает автоповтор нажатия (winit `KeyEvent::repeat`):
+    /// такие события игнорируются. Hotkey-клавиши и F11 не запоминаются в
+    /// `active`, чтобы потерянный release (например, во время перехода в
+    /// полноэкранный режим или при модальном диалоге) не блокировал команду
+    /// до следующего нажатия.
     pub fn handle_key(
         &mut self,
         code: KeyCode,
         state: ElementState,
         modifiers: ModifiersState,
+        repeat: bool,
     ) -> Vec<InputAction> {
+        if repeat && state == ElementState::Pressed {
+            return Vec::new();
+        }
         match state {
             ElementState::Pressed => {
                 if self.active.contains_key(&code) {
                     return Vec::new();
                 }
                 if code == KeyCode::F11 {
-                    self.active.insert(code, Binding::default());
                     return vec![InputAction::Command(AppCommand::ToggleFullscreen)];
                 }
                 if modifiers.super_key() {
@@ -222,7 +230,6 @@ impl InputState {
                         }
                         _ => None,
                     };
-                    self.active.insert(code, Binding::default());
                     return command
                         .map(|command| vec![InputAction::Command(command)])
                         .unwrap_or_default();
@@ -350,11 +357,19 @@ mod tests {
     }
 
     fn press(input: &mut InputState, code: KeyCode, mods: ModifiersState) -> Vec<InputAction> {
-        input.handle_key(code, Pressed, mods)
+        input.handle_key(code, Pressed, mods, false)
+    }
+
+    fn press_repeat(
+        input: &mut InputState,
+        code: KeyCode,
+        mods: ModifiersState,
+    ) -> Vec<InputAction> {
+        input.handle_key(code, Pressed, mods, true)
     }
 
     fn release(input: &mut InputState, code: KeyCode, mods: ModifiersState) -> Vec<InputAction> {
-        input.handle_key(code, Released, mods)
+        input.handle_key(code, Released, mods, false)
     }
 
     fn key(key: SpectrumKey, pressed: bool) -> InputAction {
@@ -717,7 +732,7 @@ mod tests {
                 "{code:?}"
             );
             assert!(
-                press(&mut input, code, super_key).is_empty(),
+                press_repeat(&mut input, code, super_key).is_empty(),
                 "{code:?} repeat"
             );
             assert!(
@@ -731,7 +746,7 @@ mod tests {
             press(&mut input, KeyCode::KeyF, super_control),
             vec![InputAction::Command(AppCommand::ToggleFullscreen)]
         );
-        assert!(press(&mut input, KeyCode::KeyF, super_control).is_empty());
+        assert!(press_repeat(&mut input, KeyCode::KeyF, super_control).is_empty());
         assert!(release(&mut input, KeyCode::KeyF, super_control).is_empty());
 
         // KeyF с Super, но без Control — вне списка hotkeys.
@@ -743,7 +758,7 @@ mod tests {
             press(&mut input, KeyCode::F11, m),
             vec![InputAction::Command(AppCommand::ToggleFullscreen)]
         );
-        assert!(press(&mut input, KeyCode::F11, m).is_empty());
+        assert!(press_repeat(&mut input, KeyCode::F11, m).is_empty());
         assert!(release(&mut input, KeyCode::F11, m).is_empty());
         assert_eq!(
             press(&mut input, KeyCode::F11, super_key),
@@ -775,6 +790,73 @@ mod tests {
                 key(SpectrumKey::Num8, false),
                 InputAction::Kempston(JoystickState::default()),
             ]
+        );
+    }
+
+    #[test]
+    fn lost_release_of_hotkeys_and_repeat_events() {
+        let m = none();
+        let super_key = ModifiersState::SUPER;
+        let super_control = ModifiersState::SUPER | ModifiersState::CONTROL;
+
+        // Быстрый тап F11: release теряется во время перехода в полноэкранный
+        // режим, следующее нажатие должно снова переключать режим.
+        let mut input = InputState::new();
+        assert_eq!(
+            press(&mut input, KeyCode::F11, m),
+            vec![InputAction::Command(AppCommand::ToggleFullscreen)]
+        );
+        assert_eq!(
+            press(&mut input, KeyCode::F11, m),
+            vec![InputAction::Command(AppCommand::ToggleFullscreen)]
+        );
+        assert!(release(&mut input, KeyCode::F11, m).is_empty());
+
+        // Cmd+O с модальным диалогом и Cmd+Ctrl+F с переходом fullscreen:
+        // потерянный release не блокирует повторную команду.
+        assert_eq!(
+            press(&mut input, KeyCode::KeyO, super_key),
+            vec![InputAction::Command(AppCommand::OpenFile)]
+        );
+        assert_eq!(
+            press(&mut input, KeyCode::KeyO, super_key),
+            vec![InputAction::Command(AppCommand::OpenFile)]
+        );
+        assert!(release(&mut input, KeyCode::KeyO, super_key).is_empty());
+        assert_eq!(
+            press(&mut input, KeyCode::KeyF, super_control),
+            vec![InputAction::Command(AppCommand::ToggleFullscreen)]
+        );
+        assert_eq!(
+            press(&mut input, KeyCode::KeyF, super_control),
+            vec![InputAction::Command(AppCommand::ToggleFullscreen)]
+        );
+        assert!(release(&mut input, KeyCode::KeyF, super_control).is_empty());
+
+        // Автоповтор (repeat=true) игнорируется и для hotkey, и для обычных клавиш,
+        // в том числе после отпускания/потери release.
+        let mut input = InputState::new();
+        assert!(press_repeat(&mut input, KeyCode::F11, m).is_empty());
+        assert!(press_repeat(&mut input, KeyCode::KeyO, super_key).is_empty());
+        assert!(press_repeat(&mut input, KeyCode::KeyA, m).is_empty());
+
+        assert_eq!(
+            press(&mut input, KeyCode::KeyA, m),
+            vec![key(SpectrumKey::A, true)]
+        );
+        assert!(press_repeat(&mut input, KeyCode::KeyA, m).is_empty());
+        assert_eq!(
+            release(&mut input, KeyCode::KeyA, m),
+            vec![key(SpectrumKey::A, false)]
+        );
+        assert!(press_repeat(&mut input, KeyCode::KeyA, m).is_empty());
+        assert_eq!(
+            press(&mut input, KeyCode::KeyA, m),
+            vec![key(SpectrumKey::A, true)]
+        );
+        assert_eq!(
+            release(&mut input, KeyCode::KeyA, m),
+            vec![key(SpectrumKey::A, false)]
         );
     }
 
