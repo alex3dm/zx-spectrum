@@ -1,6 +1,3 @@
-// Модуль crate-private и будет использован в следующих задачах плана (ULA/Machine).
-#![allow(dead_code)]
-
 /// Размер ПЗУ Spectrum 48K.
 pub const ROM_SIZE: usize = 0x4000;
 /// Размер ОЗУ Spectrum 48K.

@@ -1,7 +1,3 @@
-// Временно: функции модуля используются только тестами до подключения ULA
-// (задачи 5–7). Убрать после подключения.
-#![allow(dead_code)]
-
 use crate::audio::Audio;
 use crate::memory::Memory;
 use crate::video::{
