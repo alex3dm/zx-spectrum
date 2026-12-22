@@ -2,8 +2,9 @@
 // (задачи 5–7). Убрать после подключения.
 #![allow(dead_code)]
 
+use crate::audio::Audio;
 use crate::memory::Memory;
-use crate::video::{attribute_address, bitmap_address};
+use crate::video::{FRAME_PIXELS, PALETTE, SCREEN_WIDTH, attribute_address, bitmap_address};
 
 /// Длительность одной строки развёртки в тактах.
 pub const TSTATES_PER_LINE: u64 = 224;
@@ -80,10 +81,128 @@ pub fn floating_bus_byte(t: u64, memory: &Memory) -> u8 {
     }
 }
 
+/// Состояние ULA: время, бордюр, кадровые буферы и бипер.
+pub struct Ula {
+    time: u64,
+    frame_pos: u64,
+    line: u64,
+    rel: u64,
+    border_pending: u8,
+    border_latched: u8,
+    last_port_fe: u8,
+    beeper_high: bool,
+    frame_current: Vec<u32>,
+    frame_completed: Vec<u32>,
+    completed_frames: u64,
+    bitmap_latch: [u8; 2],
+    attr_latch: [u8; 2],
+}
+
+impl Ula {
+    /// Создаёт ULA в начале кадра с чёрным бордюром и пустыми буферами.
+    pub fn new() -> Self {
+        Self {
+            time: 0,
+            frame_pos: 0,
+            line: 0,
+            rel: 0,
+            border_pending: 0,
+            border_latched: 0,
+            last_port_fe: 0,
+            beeper_high: false,
+            frame_current: vec![0u32; FRAME_PIXELS],
+            frame_completed: vec![0u32; FRAME_PIXELS],
+            completed_frames: 0,
+            bitmap_latch: [0; 2],
+            attr_latch: [0; 2],
+        }
+    }
+
+    /// Текущее время ULA в T-тактах.
+    #[cfg(test)]
+    pub fn time(&self) -> u64 {
+        self.time
+    }
+
+    /// Число завершённых кадров.
+    pub fn completed_frames(&self) -> u64 {
+        self.completed_frames
+    }
+
+    /// Последний завершённый кадр (448×312 пикселей в формате `0x00RRGGBB`).
+    pub fn framebuffer(&self) -> &[u32] {
+        &self.frame_completed
+    }
+
+    /// Текущий (ещё не завершённый) кадр — для юнит-тестов.
+    #[cfg(test)]
+    pub fn current_frame(&self) -> &[u32] {
+        &self.frame_current
+    }
+
+    /// Защёлкнутый цвет бордюра (0..=7) — для юнит-тестов.
+    #[cfg(test)]
+    pub fn border_color(&self) -> u8 {
+        self.border_latched
+    }
+
+    /// Уровень бипера на последнем записанном такте порта 0xFE.
+    pub fn beeper_high(&self) -> bool {
+        self.beeper_high
+    }
+
+    /// Продвигает ULA до такта `t`, попутно рисуя кадр и тикая звук.
+    ///
+    /// `_memory` зарезервирован для чтения экрана и атрибутов (Task 6).
+    pub fn advance_to(&mut self, t: u64, _memory: &Memory, audio: &mut Audio) {
+        while self.time < t {
+            if self.rel.is_multiple_of(4) {
+                self.border_latched = self.border_pending;
+            }
+            let color = PALETTE[self.border_latched as usize];
+            let base = self.line as usize * SCREEN_WIDTH + 2 * self.rel as usize;
+            self.frame_current[base] = color;
+            self.frame_current[base + 1] = color;
+            audio.tick(self.beeper_high);
+            self.time += 1;
+            self.frame_pos += 1;
+            self.rel += 1;
+            if self.rel == TSTATES_PER_LINE {
+                self.rel = 0;
+                self.line += 1;
+            }
+            if self.line == LINES_PER_FRAME {
+                self.line = 0;
+                self.frame_pos = 0;
+                core::mem::swap(&mut self.frame_current, &mut self.frame_completed);
+                self.frame_current.fill(0);
+                self.completed_frames += 1;
+            }
+        }
+    }
+
+    /// Запись в порт 0xFE: сначала продвигает ULA до такта `t`, затем
+    /// фиксирует значение порта (бордюр — биты 0..=2, бипер — бит 4).
+    pub fn port_write(&mut self, t: u64, val: u8, memory: &Memory, audio: &mut Audio) {
+        self.advance_to(t, memory, audio);
+        self.last_port_fe = val;
+        self.border_pending = val & 0x07;
+        self.beeper_high = val & 0x10 != 0;
+    }
+}
+
+impl Default for Ula {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::Audio;
     use crate::memory::{Memory, ROM_SIZE};
+    use crate::video::FRAME_PIXELS;
 
     #[test]
     fn contention_pattern_and_windows() {
@@ -124,6 +243,85 @@ mod tests {
         assert_eq!((line_of(14_336), line_tstate(14_336)), (64, 0));
         assert_eq!((line_of(69_887), line_tstate(69_887)), (311, 223));
         assert_eq!(frame_tstate(69_889), 1);
+    }
+
+    #[test]
+    fn border_latched_every_4_tstates_and_write_timing() {
+        let mem = Memory::new(&[0u8; ROM_SIZE]);
+        let mut audio = Audio::new(44_100);
+        let mut ula = Ula::new();
+        assert_eq!((ula.time(), ula.completed_frames()), (0, 0));
+        assert_eq!(ula.framebuffer().len(), FRAME_PIXELS);
+        // запись в такт 5: тики 0..5 уже нарисованы старым цветом (защёлка на 4 T — старая)
+        ula.port_write(5, 0x02, &mem, &mut audio);
+        ula.advance_to(12, &mem, &mut audio);
+        let row = &ula.current_frame()[0..448];
+        assert!(row[0..16].iter().all(|&p| p == 0x000000)); // тики 0..7 — старый цвет
+        assert!(row[16..24].iter().all(|&p| p == 0xD70000)); // тики 8..11 — красный
+        // запись ровно в границу 4 T: действует с этого же такта
+        let mut ula = Ula::new();
+        let mut audio = Audio::new(44_100);
+        ula.port_write(8, 0x04, &mem, &mut audio);
+        ula.advance_to(12, &mem, &mut audio);
+        let row = &ula.current_frame()[0..448];
+        assert!(row[0..16].iter().all(|&p| p == 0));
+        assert!(row[16..24].iter().all(|&p| p == 0x00D700));
+        assert_eq!(ula.border_color(), 4);
+        // запись в такт 4 (граница): порт-запись сначала продвигает ULA до t -> тик 4 ещё не нарисован
+        let mut ula = Ula::new();
+        let mut audio = Audio::new(44_100);
+        ula.port_write(4, 0x01, &mem, &mut audio);
+        ula.advance_to(8, &mem, &mut audio);
+        assert!(ula.current_frame()[0..8].iter().all(|&p| p == 0)); // тики 0..3 — чёрные
+        assert!(ula.current_frame()[8..16].iter().all(|&p| p == 0x0000D7)); // тики 4..7 — синие
+    }
+
+    #[test]
+    fn beeper_drives_audio_on_every_tick() {
+        let mem = Memory::new(&[0u8; ROM_SIZE]);
+        let mut audio = Audio::new(44_100);
+        let mut ula = Ula::new();
+        ula.port_write(0, 0x10, &mem, &mut audio); // beeper high с такта 0
+        assert!(ula.beeper_high());
+        ula.advance_to(158, &mem, &mut audio);
+        let mut out = Vec::new();
+        audio.take(&mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 1.0).abs() < 1e-5);
+        assert!((out[1] - 0.995).abs() < 1e-5);
+        ula.port_write(158, 0x00, &mem, &mut audio); // low начиная с такта 158
+        assert!(!ula.beeper_high());
+        ula.advance_to(238, &mem, &mut audio);
+        let mut out = Vec::new();
+        audio.take(&mut out);
+        assert_eq!(out.len(), 1); // сэмпл 2: [158,238) — низкий
+        let expect = 0.0 - 1.0 + 0.995 * 0.995;
+        assert!((out[0] - expect).abs() < 1e-4, "{} vs {expect}", out[0]);
+        assert_eq!(ula.border_color(), 0); // бит 4 не трогает бордюр
+        // порт 0xFE: младшие 3 бита — бордюр
+        ula.port_write(238, 0x07, &mem, &mut audio);
+        ula.advance_to(244, &mem, &mut audio);
+        assert_eq!(ula.border_color(), 7);
+    }
+
+    #[test]
+    fn frame_completion_swaps_buffers_and_counts_frames() {
+        let mem = Memory::new(&[0u8; ROM_SIZE]);
+        let mut audio = Audio::new(44_100);
+        let mut ula = Ula::new();
+        ula.port_write(20, 0x02, &mem, &mut audio); // advance_to(20), затем защёлка на 20 -> x=40 красный
+        ula.advance_to(69_888, &mem, &mut audio);
+        assert_eq!((ula.time(), ula.completed_frames()), (69_888, 1));
+        let fb = ula.framebuffer();
+        assert_eq!(fb[0], 0x000000); // пиксель (line 0, x 0) — ещё чёрный
+        assert_eq!(fb[448 + 40], 0xD70000); // line 1, x=40 (тик 20+) — красный
+        assert_eq!(fb[311 * 448 + 447], 0xD70000); // последний пиксель кадра
+        let mut out = Vec::new();
+        audio.take(&mut out);
+        assert_eq!(out.len(), 880); // start(880)=69841 <= 69888 < start(881)=69920
+        ula.advance_to(2 * 69_888, &mem, &mut audio);
+        assert_eq!(ula.completed_frames(), 2);
+        assert_eq!(ula.framebuffer()[448 + 2], 0xD70000); // во втором кадре бордюр уже красный с тика 0
     }
 
     #[test]
