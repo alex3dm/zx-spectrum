@@ -9,5 +9,6 @@ name = "zx-spectrum"
 path = "src/main.rs"
 
 [dependencies]
+cpal = "0.18.2"
 winit = "0.30.13"
 zx-core = { path = "../zx-core" }
