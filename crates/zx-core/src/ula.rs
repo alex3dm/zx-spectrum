@@ -4,7 +4,9 @@
 
 use crate::audio::Audio;
 use crate::memory::Memory;
-use crate::video::{FRAME_PIXELS, PALETTE, SCREEN_WIDTH, attribute_address, bitmap_address};
+use crate::video::{
+    FRAME_PIXELS, PALETTE, SCREEN_WIDTH, attribute_address, bitmap_address, pixel_color,
+};
 
 /// Длительность одной строки развёртки в тактах.
 pub const TSTATES_PER_LINE: u64 = 224;
@@ -153,16 +155,52 @@ impl Ula {
 
     /// Продвигает ULA до такта `t`, попутно рисуя кадр и тикая звук.
     ///
-    /// `_memory` зарезервирован для чтения экрана и атрибутов (Task 6).
-    pub fn advance_to(&mut self, t: u64, _memory: &Memory, audio: &mut Audio) {
+    /// В строках экрана читает растровые байты и атрибуты из `memory` по
+    /// расписанию выборки, а в активном окне выводит пиксели из защёлок;
+    /// вне окна рисует защёлкнутый цвет бордюра.
+    pub fn advance_to(&mut self, t: u64, memory: &Memory, audio: &mut Audio) {
         while self.time < t {
             if self.rel.is_multiple_of(4) {
                 self.border_latched = self.border_pending;
             }
-            let color = PALETTE[self.border_latched as usize];
-            let base = self.line as usize * SCREEN_WIDTH + 2 * self.rel as usize;
-            self.frame_current[base] = color;
-            self.frame_current[base + 1] = color;
+            let on_display_line =
+                (FIRST_DISPLAY_LINE..FIRST_DISPLAY_LINE + DISPLAY_LINES).contains(&self.line);
+            if on_display_line && self.rel < 128 {
+                let y = (self.line - FIRST_DISPLAY_LINE) as u8;
+                let g = (self.rel / 8) as u8;
+                match self.rel % 8 {
+                    2 => self.bitmap_latch[0] = memory.read(bitmap_address(y, 2 * g)),
+                    3 => self.attr_latch[0] = memory.read(attribute_address(y, 2 * g)),
+                    4 => self.bitmap_latch[1] = memory.read(bitmap_address(y, 2 * g + 1)),
+                    5 => self.attr_latch[1] = memory.read(attribute_address(y, 2 * g + 1)),
+                    _ => {}
+                }
+            }
+            if on_display_line && (4..132).contains(&self.rel) {
+                let x = 2 * self.rel as usize;
+                let c = (self.rel - 4) / 4;
+                let slot = (c & 1) as usize;
+                let phase = ((self.rel - 4) % 4) as u8;
+                let flash_on = ((self.completed_frames >> 4) & 1) == 1;
+                let pixel = self.line as usize * SCREEN_WIDTH + x;
+                self.frame_current[pixel] = pixel_color(
+                    self.bitmap_latch[slot],
+                    self.attr_latch[slot],
+                    phase * 2,
+                    flash_on,
+                );
+                self.frame_current[pixel + 1] = pixel_color(
+                    self.bitmap_latch[slot],
+                    self.attr_latch[slot],
+                    phase * 2 + 1,
+                    flash_on,
+                );
+            } else {
+                let color = PALETTE[self.border_latched as usize];
+                let base = self.line as usize * SCREEN_WIDTH + 2 * self.rel as usize;
+                self.frame_current[base] = color;
+                self.frame_current[base + 1] = color;
+            }
             audio.tick(self.beeper_high);
             self.time += 1;
             self.frame_pos += 1;
@@ -357,5 +395,117 @@ mod tests {
         for &(t, v) in cases {
             assert_eq!(floating_bus_byte(t, &mem), v, "t={t}");
         }
+    }
+
+    #[test]
+    fn screen_pixels_come_from_fetches_at_exact_ticks() {
+        let mut mem = Memory::new(&[0u8; ROM_SIZE]);
+        for c in 0..32u16 {
+            mem.write(0x5800 + c, 0x07);
+        } // ink white, paper black, normal
+        mem.write(0x4000, 0xAA); // 1010_1010
+        mem.write(0x4001, 0xCC); // 1100_1100
+        let mut audio = Audio::new(44_100);
+        let mut ula = Ula::new();
+        ula.advance_to(14_340, &mem, &mut audio); // тики < 14340: пиксели экрана ещё не рисовались
+        assert!(
+            ula.current_frame()[64 * 448 + 8..64 * 448 + 16]
+                .iter()
+                .all(|&p| p == 0)
+        );
+        ula.advance_to(14_341, &mem, &mut audio); // тик 14340 = rel 4: первые 2 пикселя ячейки 0
+        assert_eq!(
+            &ula.current_frame()[64 * 448 + 8..64 * 448 + 10],
+            &[0xD7D7D7, 0x000000]
+        );
+        ula.advance_to(14_344, &mem, &mut audio); // ячейка 0 дорисована (тики 14340..14343, rel 4..7)
+        assert_eq!(
+            &ula.current_frame()[64 * 448 + 8..64 * 448 + 16],
+            &[
+                0xD7D7D7, 0x000000, 0xD7D7D7, 0x000000, 0xD7D7D7, 0x000000, 0xD7D7D7, 0x000000
+            ]
+        );
+        assert!(
+            ula.current_frame()[64 * 448 + 16..64 * 448 + 24]
+                .iter()
+                .all(|&p| p == 0)
+        ); // ячейка 1 ещё не выведена
+        ula.advance_to(14_348, &mem, &mut audio); // тик 14344 = rel 8: ячейка 1 (0xCC)
+        assert_eq!(
+            &ula.current_frame()[64 * 448 + 16..64 * 448 + 24],
+            &[
+                0xD7D7D7, 0xD7D7D7, 0x000000, 0x000000, 0xD7D7D7, 0xD7D7D7, 0x000000, 0x000000
+            ]
+        );
+        // бордюр слева/справа от экрана: rel 0..3 -> x 0..7, rel 132 -> x 264
+        assert_eq!(ula.current_frame()[64 * 448], 0x000000);
+        ula.advance_to(14_469, &mem, &mut audio); // тик rel 132 (14468) — правый бордюр
+        assert_eq!(ula.current_frame()[64 * 448 + 264], 0x000000);
+    }
+
+    #[test]
+    fn bright_and_flash_attributes() {
+        let mut mem = Memory::new(&[0u8; ROM_SIZE]);
+        mem.write(0x5800, 0x4A); // bright, ink red(2), paper blue(1)
+        mem.write(0x4000, 0xF0); // 1111_0000
+        let mut audio = Audio::new(44_100);
+        let mut ula = Ula::new();
+        ula.advance_to(14_348, &mem, &mut audio); // кадр 0, ячейка 0
+        let cell0 = |ula: &Ula| ula.current_frame()[64 * 448 + 8..64 * 448 + 16].to_vec();
+        assert_eq!(&cell0(&ula)[0..2], &[0xFF0000, 0xFF0000]); // bright ink red
+        assert_eq!(&cell0(&ula)[4..6], &[0x0000FF, 0x0000FF]); // bright paper blue
+        // flash: attr 0x82 (flash, ink red 2, paper black 0), bitmap 0xFF -> кадр 0 ink red
+        let mut mem = Memory::new(&[0u8; ROM_SIZE]);
+        mem.write(0x5800, 0x82);
+        mem.write(0x4000, 0xFF);
+        let mut ula = Ula::new();
+        let mut audio = Audio::new(44_100);
+        ula.advance_to(14_348, &mem, &mut audio);
+        assert_eq!(ula.current_frame()[64 * 448 + 8], 0xD70000);
+        // кадр 16 (flash_on): ink/paper меняются -> пиксель-«1» становится paper (чёрный)
+        ula.advance_to(16 * 69_888 + 14_348, &mem, &mut audio);
+        assert_eq!(ula.current_frame()[64 * 448 + 8], 0x000000);
+        // кадр 32: снова нормально
+        ula.advance_to(32 * 69_888 + 14_348, &mem, &mut audio);
+        assert_eq!(ula.current_frame()[64 * 448 + 8], 0xD70000);
+    }
+
+    #[test]
+    fn mid_line_memory_changes_take_effect_at_next_fetch() {
+        let mut mem = Memory::new(&[0u8; ROM_SIZE]);
+        for c in 0..32u16 {
+            mem.write(0x5800 + c, 0x07);
+        } // ink white, paper black
+        mem.write(0x4001, 0x00);
+        mem.write(0x4002, 0x00);
+        let mut audio = Audio::new(44_100);
+        let mut ula = Ula::new();
+        // к тику 14344 уже прошли выборки bitmap1 (rel 4 = тик 14340) и attr1 (rel 5 = тик 14341)
+        ula.advance_to(14_344, &mem, &mut audio);
+        mem.write(0x4001, 0xFF); // поздно для ячейки 1 текущего кадра
+        // ячейка 2: bitmap2 выбирается на rel 10 = тик 14346; меняем до этого тика
+        ula.advance_to(14_345, &mem, &mut audio);
+        mem.write(0x4002, 0xFF);
+        ula.advance_to(14_348, &mem, &mut audio);
+        assert!(
+            ula.current_frame()[64 * 448 + 16..64 * 448 + 24]
+                .iter()
+                .all(|&p| p == 0x000000)
+        );
+        // ячейка 3: bitmap3 (0x4003) выбирается на rel 12 = тик 14348, атрибут (0x5803) — на rel 13 = 14349;
+        // меняем оба до этих выборок (до тика 14348), вывод ячейки 3 — тики rel 16..19 (14352..14355)
+        mem.write(0x5803, 0x47); // bright ink white (вместо обычного белого 0x07)
+        mem.write(0x4003, 0xFF); // все пиксели — ink
+        ula.advance_to(14_356, &mem, &mut audio); // ячейка 2 выведена в тиках 14348..14351 (x 24..31)
+        assert!(
+            ula.current_frame()[64 * 448 + 24..64 * 448 + 32]
+                .iter()
+                .all(|&p| p == 0xD7D7D7)
+        );
+        assert!(
+            ula.current_frame()[64 * 448 + 32..64 * 448 + 40]
+                .iter()
+                .all(|&p| p == 0xFFFFFF)
+        );
     }
 }
