@@ -200,6 +200,8 @@ impl TapePlayer {
                 self.pc = pc + 1;
             }
             TapeBlock::Stop => {
+                // Stop потребляется: следующий явный play продолжит со следующего блока.
+                self.pc = pc + 1;
                 self.playing = false;
             }
             TapeBlock::Jump { target } => {
@@ -461,6 +463,69 @@ mod tests {
         assert!(t.level_at(10)); // уровень остановившегося импульса держится
         assert!(!t.is_playing());
         assert!(t.level_at(100));
+        assert!(!t.is_playing());
+    }
+
+    #[test]
+    fn play_after_stop_resumes_next_block() {
+        // Stop потребляется: пока транспорт стоит, второй блок не играет, но явный
+        // play() продолжает со следующего блока.
+        let mut t = player(vec![pulses(&[10], 0), TapeBlock::Stop, pulses(&[10], 0)]);
+        t.play(0);
+        assert!(t.level_at(0));
+        assert!(t.level_at(10)); // уровень остановившегося импульса держится
+        assert!(!t.is_playing());
+        assert!(t.level_at(100)); // после Stop второй блок всё ещё не играет
+        assert!(!t.is_playing());
+
+        t.play(200);
+        assert!(!t.level_at(200)); // второй импульс переключает high -> low
+        assert!(t.is_playing());
+        assert!(!t.level_at(209));
+        assert!(t.is_playing());
+        assert!(!t.level_at(210)); // конец программы, уровень low держится
+        assert!(!t.is_playing());
+    }
+
+    #[test]
+    fn stop_as_last_block_then_play_reaches_end() {
+        let mut t = player(vec![pulses(&[10], 0), TapeBlock::Stop]);
+        t.play(0);
+        assert!(t.level_at(0));
+        assert!(t.level_at(10)); // импульс закончился, Stop потреблён, уровень high
+        assert!(!t.is_playing());
+
+        // Stop был последним блоком: повторный play доходит до конца без зависания.
+        t.play(100);
+        assert!(!t.is_playing());
+        assert!(t.level_at(200));
+        assert!(!t.is_playing());
+        t.play(300);
+        assert!(!t.is_playing());
+    }
+
+    #[test]
+    fn stop_inside_loop_resumes_at_loop_end() {
+        let mut t = player(vec![
+            TapeBlock::LoopStart { count: 2 },
+            pulses(&[5], 0),
+            TapeBlock::Stop,
+            TapeBlock::LoopEnd { target: 0 },
+        ]);
+        t.play(0);
+        assert!(t.level_at(0));
+        assert!(t.level_at(5)); // Stop после первого прохода, уровень high держится
+        assert!(!t.is_playing());
+
+        t.play(100);
+        assert!(!t.level_at(100)); // LoopEnd продолжил второй проход, импульс low
+        assert!(t.is_playing());
+        assert!(!t.level_at(105)); // Stop второго прохода, уровень low держится
+        assert!(!t.is_playing());
+
+        t.play(200); // LoopEnd исчерпал цикл -> конец программы
+        assert!(!t.is_playing());
+        assert!(!t.level_at(300));
         assert!(!t.is_playing());
     }
 
