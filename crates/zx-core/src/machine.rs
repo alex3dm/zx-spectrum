@@ -380,6 +380,20 @@ impl Bus for MachineBus<'_> {
         self.ula.advance_to(t, self.memory, self.audio);
         crate::ula::int_active(t)
     }
+
+    fn contend_internal(&mut self, t: u64, addr: u16, cycles: u32) -> u32 {
+        if !(0x4000..=0x7FFF).contains(&addr) {
+            return 0;
+        }
+        let mut cur = t;
+        let mut wait = 0u32;
+        for _ in 0..cycles {
+            let d = contention_delay(cur);
+            wait += d;
+            cur += u64::from(d) + 1;
+        }
+        wait
+    }
 }
 
 #[cfg(test)]
@@ -452,6 +466,48 @@ mod tests {
             assert_eq!(bus.read_mem(t, 0x8000).1, 0);
             assert_eq!(bus.read_mem(t, 0x3FFF).1, 0);
         }
+    }
+
+    #[test]
+    fn contend_internal_recurrence_and_address_range() {
+        let rom = [0u8; 0x4000];
+        let mut m = Machine::new(&rom, Config::default()).unwrap();
+        let mut bus = m.bus();
+        // 48K: только 0x4000..=0x7FFF контеншится.
+        assert_eq!(bus.contend_internal(14_335, 0x3FFF, 1), 0);
+        assert_eq!(bus.contend_internal(14_335, 0x8000, 1), 0);
+        assert_eq!(bus.contend_internal(14_335, 0x0000, 1), 0);
+        // 14335: задержка 6, затем 14342 (слот 7) — 0, затем 14343 — снова 6.
+        assert_eq!(bus.contend_internal(14_335, 0x5B00, 1), 6);
+        assert_eq!(bus.contend_internal(14_335, 0x5B00, 2), 6);
+        assert_eq!(bus.contend_internal(14_335, 0x5B00, 3), 12);
+        // 14338 (слот 3): задержка 3, затем 14342 — 0.
+        assert_eq!(bus.contend_internal(14_338, 0x4000, 2), 3);
+    }
+
+    #[test]
+    fn jr_in_contended_memory_contends_internal_cycles() {
+        // JR -2 в контеншн-области: M1 4T+6, чтение e 3T+4, 5 внутренних тактов
+        // с адресом байта смещения (0x5B01) дают 5+0+6+0+6 = 17 ожиданий.
+        let rom = [0u8; 0x4000];
+        let mut m = Machine::new(&rom, Config::default()).unwrap();
+        m.poke_mem(0x5B00, 0x18);
+        m.poke_mem(0x5B01, 0xFE);
+        m.cpu_mut().pc = 0x5B00;
+        m.cpu_mut().tstates = 14_335;
+        m.step_instruction();
+        assert_eq!(m.cpu().pc, 0x5B00);
+        assert_eq!(m.tstates(), 14_374);
+
+        // То же в неконтеншн-области: 4 + 3 + 5 = 12 T без ожиданий.
+        let mut m = Machine::new(&rom, Config::default()).unwrap();
+        m.poke_mem(0x9000, 0x18);
+        m.poke_mem(0x9001, 0xFE);
+        m.cpu_mut().pc = 0x9000;
+        m.cpu_mut().tstates = 14_335;
+        m.step_instruction();
+        assert_eq!(m.cpu().pc, 0x9000);
+        assert_eq!(m.tstates(), 14_347);
     }
 
     #[test]

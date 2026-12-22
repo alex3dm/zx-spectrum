@@ -32,7 +32,7 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             cpu.f = f;
             cpu.q = true;
             cpu.wz = hl.wrapping_add(1);
-            cpu.internal(7);
+            cpu.internal(bus, 7, cpu.ir());
         }
 
         // NEG и все алиасы: 8 T.
@@ -66,15 +66,19 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
 
         // LD I,A / LD R,A: 9 T.
         0x47 => {
+            let ir = cpu.ir();
+            cpu.internal(bus, 1, ir);
             cpu.i = cpu.a;
-            cpu.internal(1);
         }
         0x4F => {
+            let ir = cpu.ir();
+            cpu.internal(bus, 1, ir);
             cpu.r = cpu.a;
-            cpu.internal(1);
         }
         // LD A,I / LD A,R: 9 T; P/V=IFF2.
         0x57 | 0x5F => {
+            let ir = cpu.ir();
+            cpu.internal(bus, 1, ir);
             let val = if op == 0x57 { cpu.i } else { cpu.r };
             cpu.a = val;
             let mut f = (cpu.f & FLAG_C) | (val & (FLAG_S | FLAG_X | FLAG_Y));
@@ -86,14 +90,13 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             }
             cpu.f = f;
             cpu.q = true;
-            cpu.internal(1);
         }
 
         // RRD / RLD: 18 T (чтение t=8, внутренний такт 4, запись t=15), WZ=HL+1.
         0x67 | 0x6F => {
             let addr = u16::from_be_bytes([cpu.h, cpu.l]);
             let m = cpu.read_mem(bus, addr);
-            cpu.internal(4);
+            cpu.internal(bus, 4, addr);
             let a = cpu.a;
             let (new_a, new_m) = if op == 0x67 {
                 ((a & 0xF0) | (m & 0x0F), ((a & 0x0F) << 4) | (m >> 4))
@@ -134,7 +137,7 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             let de = u16::from_be_bytes([cpu.d, cpu.e]);
             let byte = cpu.read_mem(bus, hl);
             cpu.write_mem(bus, de, byte);
-            cpu.internal(2);
+            cpu.internal(bus, 2, de);
             let delta = if dec { u16::MAX } else { 1 };
             let [h, l] = hl.wrapping_add(delta).to_be_bytes();
             let [d, e] = de.wrapping_add(delta).to_be_bytes();
@@ -156,7 +159,7 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             }
             cpu.f = f;
             cpu.q = true;
-            if block_repeat(cpu, repeat && bc_after != 0) {
+            if block_repeat(cpu, bus, repeat && bc_after != 0, de) {
                 cpu.wz = cpu.pc.wrapping_add(1);
             }
         }
@@ -167,7 +170,7 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             let repeat = op & 0x10 != 0;
             let hl = u16::from_be_bytes([cpu.h, cpu.l]);
             let byte = cpu.read_mem(bus, hl);
-            cpu.internal(5);
+            cpu.internal(bus, 5, hl);
             let bc_after = u16::from_be_bytes([cpu.b, cpu.c]).wrapping_sub(1);
             let [b, c] = bc_after.to_be_bytes();
             cpu.b = b;
@@ -191,7 +194,7 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             }
             cpu.f = f;
             cpu.q = true;
-            if block_repeat(cpu, repeat && bc_after != 0 && cpu.a != byte) {
+            if block_repeat(cpu, bus, repeat && bc_after != 0 && cpu.a != byte, hl) {
                 cpu.wz = cpu.pc.wrapping_add(1);
             } else {
                 cpu.wz = cpu.wz.wrapping_add(delta);
@@ -204,7 +207,7 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             let repeat = op & 0x10 != 0;
             let bc_old = u16::from_be_bytes([cpu.b, cpu.c]);
             let hl = u16::from_be_bytes([cpu.h, cpu.l]);
-            cpu.internal(1);
+            cpu.internal(bus, 1, cpu.ir());
             let val = cpu.io_read(bus, bc_old);
             cpu.write_mem(bus, hl, val);
             let new_b = cpu.b.wrapping_sub(1);
@@ -220,7 +223,7 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             };
             cpu.f = io_block_flags(base, val, new_b);
             cpu.q = true;
-            if block_repeat(cpu, repeat && new_b != 0) {
+            if block_repeat(cpu, bus, repeat && new_b != 0, hl) {
                 cpu.f = io_block_repeat_flags(cpu.pc, base, val, new_b);
                 cpu.wz = cpu.pc.wrapping_add(1);
             } else {
@@ -233,10 +236,10 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             let dec = op & 0x08 != 0;
             let repeat = op & 0x10 != 0;
             let hl = u16::from_be_bytes([cpu.h, cpu.l]);
-            let port = u16::from_be_bytes([cpu.b, cpu.c]);
-            cpu.internal(1);
+            let port_old = u16::from_be_bytes([cpu.b, cpu.c]);
+            cpu.internal(bus, 1, cpu.ir());
             let val = cpu.read_mem(bus, hl);
-            cpu.io_write(bus, port, val);
+            cpu.io_write(bus, port_old, val);
             let new_b = cpu.b.wrapping_sub(1);
             cpu.b = new_b;
             let delta = if dec { u16::MAX } else { 1 };
@@ -247,7 +250,7 @@ pub(super) fn exec_ed<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             cpu.f = io_block_flags(base, val, new_b);
             cpu.q = true;
             let bc_after = u16::from_be_bytes([new_b, cpu.c]);
-            if block_repeat(cpu, repeat && new_b != 0) {
+            if block_repeat(cpu, bus, repeat && new_b != 0, bc_after) {
                 cpu.f = io_block_repeat_flags(cpu.pc, base, val, new_b);
                 cpu.wz = cpu.pc.wrapping_add(1);
             } else {
@@ -394,10 +397,10 @@ fn io_block_repeat_flags(pc: u16, base: u8, val: u8, new_b: u8) -> u8 {
 /// на ED-префикс, добавляет 5 T внутреннего цикла (итого 21 T за итерацию) и
 /// переписывает Y/X из битов 13/11 стартового PC (Banks 2018). Для I/O-повторов
 /// вызывающий код дополнительно заменяет флаги на `io_block_repeat_flags`.
-fn block_repeat(cpu: &mut Cpu, again: bool) -> bool {
+fn block_repeat<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, again: bool, addr: u16) -> bool {
     if again {
         cpu.pc = cpu.pc.wrapping_sub(2);
-        cpu.internal(5);
+        cpu.internal(bus, 5, addr);
         cpu.f = (cpu.f & !(FLAG_X | FLAG_Y)) | (((cpu.pc >> 8) as u8) & (FLAG_X | FLAG_Y));
     }
     again

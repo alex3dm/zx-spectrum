@@ -1,0 +1,11 @@
+# Cold boot 300 frames, then type LOAD "" + Enter on real 48K BASIC (J = LOAD keyword).
+300 J down
+304 J up
+308 SymbolShift down
+308 P down
+312 P up
+316 P down
+320 P up
+324 SymbolShift up
+324 Enter down
+328 Enter up

@@ -23,7 +23,8 @@ pub(super) fn exec_cb<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             let value = cpu.get_reg(bus, z);
             let (res, flags) = alu::rotate(kind, value, cpu.f & FLAG_C != 0);
             if z == 6 {
-                cpu.internal(1);
+                let addr = u16::from_be_bytes([cpu.h, cpu.l]);
+                cpu.internal(bus, 1, addr);
             }
             cpu.set_reg(bus, z, res);
             cpu.f = flags;
@@ -36,7 +37,8 @@ pub(super) fn exec_cb<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
             cpu.f = alu::bit_flags(value, y, xy_from, cpu.f);
             cpu.q = true;
             if z == 6 {
-                cpu.internal(1);
+                let addr = u16::from_be_bytes([cpu.h, cpu.l]);
+                cpu.internal(bus, 1, addr);
             }
         }
         // RES/SET y,r/(HL): flags, WZ and q unchanged
@@ -49,7 +51,8 @@ pub(super) fn exec_cb<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, op: u8) {
                 value | mask
             };
             if z == 6 {
-                cpu.internal(1);
+                let addr = u16::from_be_bytes([cpu.h, cpu.l]);
+                cpu.internal(bus, 1, addr);
             }
             cpu.set_reg(bus, z, res);
             cpu.q = false;

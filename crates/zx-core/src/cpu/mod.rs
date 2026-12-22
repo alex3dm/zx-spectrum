@@ -192,7 +192,8 @@ impl Cpu {
         let (_op, wait) = bus.read_opcode(self.tstates, self.pc);
         self.tstates += 4 + u64::from(wait);
         self.inc_r();
-        self.internal(1);
+        // Лишний такт M1 NMI (5 T) не образует отдельного MREQ-цикла.
+        self.tstates += 1;
         let pc = self.pc;
         self.push16_raw(bus, pc);
         self.pc = 0x0066;
@@ -305,7 +306,7 @@ impl Cpu {
                 let src = op & 7;
                 let ctx = self.operand_ctx(bus, index, dst == 6 || src == 6);
                 if ctx.mem.is_some() {
-                    self.internal(5);
+                    self.internal(bus, 5, self.pc.wrapping_sub(1));
                 }
                 let val = self.get_reg_ctx(bus, src, ctx);
                 self.set_reg_ctx(bus, dst, val, ctx);
@@ -323,7 +324,7 @@ impl Cpu {
                 let val = self.read_mem(bus, self.pc);
                 self.pc = self.pc.wrapping_add(1);
                 if ctx.mem.is_some() {
-                    self.internal(2);
+                    self.internal(bus, 2, self.pc.wrapping_sub(1));
                 }
                 self.set_reg_ctx(bus, 6, val, ctx);
             }
@@ -387,7 +388,7 @@ impl Cpu {
             // LD SP,HL (под DD/FD — LD SP,IX/IY)
             0xF9 => {
                 self.sp = self.read_pair(2, index);
-                self.internal(2);
+                self.internal(bus, 2, self.ir());
             }
 
             // INC rr / DEC rr (rr=HL под DD/FD — IX/IY), 6 T (10 T с префиксом)
@@ -400,7 +401,7 @@ impl Cpu {
                     val.wrapping_add(1)
                 };
                 self.write_pair(target, new, index);
-                self.internal(2);
+                self.internal(bus, 2, self.ir());
             }
             // ADD HL,ss (под DD/FD — ADD IX/IY,ss), 11 T (15 T с префиксом).
             // S,Z,P/V сохраняются, H/C — переносы битов 11/15, N=0,
@@ -421,7 +422,7 @@ impl Cpu {
                 self.f = f;
                 self.q = true;
                 self.wz = hl.wrapping_add(1);
-                self.internal(7);
+                self.internal(bus, 7, self.ir());
             }
 
             // PUSH BC/DE/HL/AF (HL под DD/FD — IX/IY)
@@ -432,7 +433,7 @@ impl Cpu {
                     0xE5 => self.read_pair(2, index),
                     _ => u16::from_be_bytes([self.a, self.f]),
                 };
-                self.push16(bus, val);
+                self.push16(bus, val, self.ir());
             }
             // POP BC/DE/HL/AF (HL под DD/FD — IX/IY; POP AF не затрагивается)
             0xC1 | 0xD1 | 0xE1 | 0xF1 => {
@@ -474,14 +475,14 @@ impl Cpu {
                 let sp = self.sp;
                 let lo = self.read_mem(bus, sp);
                 let hi = self.read_mem(bus, sp.wrapping_add(1));
-                self.internal(1);
+                self.internal(bus, 1, sp.wrapping_add(1));
                 let old = self.read_pair(2, index);
                 let [h, l] = old.to_be_bytes();
                 self.write_mem(bus, sp.wrapping_add(1), h);
                 self.write_mem(bus, sp, l);
                 let val = u16::from_le_bytes([lo, hi]);
                 self.write_pair(2, val, index);
-                self.internal(2);
+                self.internal(bus, 2, sp);
                 self.wz = val;
             }
 
@@ -490,7 +491,7 @@ impl Cpu {
                 let src = op & 7;
                 let ctx = self.operand_ctx(bus, index, src == 6);
                 if ctx.mem.is_some() {
-                    self.internal(5);
+                    self.internal(bus, 5, self.pc.wrapping_sub(1));
                 }
                 let val = self.get_reg_ctx(bus, src, ctx);
                 self.alu_op((op >> 3) & 7, val);
@@ -506,12 +507,15 @@ impl Cpu {
                 let idx = (op >> 3) & 7;
                 let ctx = self.operand_ctx(bus, index, idx == 6);
                 if ctx.mem.is_some() {
-                    self.internal(5);
+                    self.internal(bus, 5, self.pc.wrapping_sub(1));
                 }
                 let val = self.get_reg_ctx(bus, idx, ctx);
                 let (res, flags) = alu::inc8(val);
                 if idx == 6 {
-                    self.internal(1);
+                    let addr = ctx
+                        .mem
+                        .unwrap_or_else(|| u16::from_be_bytes([self.h, self.l]));
+                    self.internal(bus, 1, addr);
                 }
                 self.set_reg_ctx(bus, idx, res, ctx);
                 self.f = (self.f & FLAG_C) | flags;
@@ -522,12 +526,15 @@ impl Cpu {
                 let idx = (op >> 3) & 7;
                 let ctx = self.operand_ctx(bus, index, idx == 6);
                 if ctx.mem.is_some() {
-                    self.internal(5);
+                    self.internal(bus, 5, self.pc.wrapping_sub(1));
                 }
                 let val = self.get_reg_ctx(bus, idx, ctx);
                 let (res, flags) = alu::dec8(val);
                 if idx == 6 {
-                    self.internal(1);
+                    let addr = ctx
+                        .mem
+                        .unwrap_or_else(|| u16::from_be_bytes([self.h, self.l]));
+                    self.internal(bus, 1, addr);
                 }
                 self.set_reg_ctx(bus, idx, res, ctx);
                 self.f = (self.f & FLAG_C) | flags;
@@ -613,7 +620,7 @@ impl Cpu {
             0x18 => {
                 let e = self.read_mem(bus, self.pc);
                 self.pc = self.pc.wrapping_add(1);
-                self.internal(5);
+                self.internal(bus, 5, self.pc.wrapping_sub(1));
                 self.pc = self.pc.wrapping_add(e as i8 as u16);
                 self.wz = self.pc;
             }
@@ -622,19 +629,19 @@ impl Cpu {
                 let e = self.read_mem(bus, self.pc);
                 self.pc = self.pc.wrapping_add(1);
                 if self.cond((op >> 3) & 3) {
-                    self.internal(5);
+                    self.internal(bus, 5, self.pc.wrapping_sub(1));
                     self.pc = self.pc.wrapping_add(e as i8 as u16);
                     self.wz = self.pc;
                 }
             }
             // DJNZ e
             0x10 => {
-                self.internal(1);
+                self.internal(bus, 1, self.ir());
                 let e = self.read_mem(bus, self.pc);
                 self.pc = self.pc.wrapping_add(1);
                 self.b = self.b.wrapping_sub(1);
                 if self.b != 0 {
-                    self.internal(5);
+                    self.internal(bus, 5, self.pc.wrapping_sub(1));
                     self.pc = self.pc.wrapping_add(e as i8 as u16);
                     self.wz = self.pc;
                 }
@@ -643,7 +650,7 @@ impl Cpu {
             0xCD => {
                 let nn = self.read_imm16(bus);
                 self.wz = nn;
-                self.push16(bus, self.pc);
+                self.push16(bus, self.pc, self.pc.wrapping_sub(1));
                 self.pc = nn;
             }
             // CALL cc,nn
@@ -651,7 +658,7 @@ impl Cpu {
                 let nn = self.read_imm16(bus);
                 self.wz = nn;
                 if self.cond((op >> 3) & 7) {
-                    self.push16(bus, self.pc);
+                    self.push16(bus, self.pc, self.pc.wrapping_sub(1));
                     self.pc = nn;
                 }
             }
@@ -662,7 +669,7 @@ impl Cpu {
             }
             // RET cc
             0xC0 | 0xC8 | 0xD0 | 0xD8 | 0xE0 | 0xE8 | 0xF0 | 0xF8 => {
-                self.internal(1);
+                self.internal(bus, 1, self.ir());
                 if self.cond((op >> 3) & 7) {
                     self.pc = self.pop16(bus);
                     self.wz = self.pc;
@@ -670,7 +677,7 @@ impl Cpu {
             }
             // RST p
             0xC7 | 0xCF | 0xD7 | 0xDF | 0xE7 | 0xEF | 0xF7 | 0xFF => {
-                self.push16(bus, self.pc);
+                self.push16(bus, self.pc, self.ir());
                 self.pc = u16::from(op & 0x38);
                 self.wz = self.pc;
             }
@@ -782,8 +789,8 @@ impl Cpu {
         u16::from_le_bytes([lo, hi])
     }
 
-    fn push16<B: Bus + ?Sized>(&mut self, bus: &mut B, val: u16) {
-        self.internal(1);
+    fn push16<B: Bus + ?Sized>(&mut self, bus: &mut B, val: u16, contend_addr: u16) {
+        self.internal(bus, 1, contend_addr);
         self.push16_raw(bus, val);
     }
 
@@ -953,8 +960,13 @@ impl Cpu {
         self.tstates += 4 + u64::from(wait);
     }
 
-    fn internal(&mut self, n: u64) {
-        self.tstates += n;
+    fn internal<B: Bus + ?Sized>(&mut self, bus: &mut B, n: u64, addr: u16) {
+        let wait = bus.contend_internal(self.tstates, addr, n as u32);
+        self.tstates += n + u64::from(wait);
+    }
+
+    fn ir(&self) -> u16 {
+        (u16::from(self.i) << 8) | u16::from(self.r)
     }
 }
 

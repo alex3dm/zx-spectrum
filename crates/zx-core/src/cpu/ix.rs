@@ -60,9 +60,9 @@ pub(super) fn exec_ddcb<B: Bus + ?Sized>(cpu: &mut Cpu, bus: &mut B, index: Inde
     cpu.pc = cpu.pc.wrapping_add(1);
     let addr = index.pair(cpu).wrapping_add(d as i8 as i16 as u16);
     cpu.wz = addr;
-    cpu.internal(2);
+    cpu.internal(bus, 2, cpu.pc.wrapping_sub(1));
     let value = cpu.read_mem(bus, addr);
-    cpu.internal(1);
+    cpu.internal(bus, 1, addr);
 
     let group = sub >> 6;
     let y = (sub >> 3) & 7;
