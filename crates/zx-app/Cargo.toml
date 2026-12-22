@@ -9,6 +9,7 @@ name = "zx-spectrum"
 path = "src/main.rs"
 
 [dependencies]
+winit = "0.30.13"
 zx-core = { path = "../zx-core" }
 
 [lints.cargo]
