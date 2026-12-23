@@ -9,7 +9,7 @@ use std::time::Instant;
 use rfd::FileDialog;
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{ModifiersState, PhysicalKey};
@@ -321,9 +321,17 @@ impl ApplicationHandler for App {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(size) => {
                 self.presented.invalidate();
                 if let Some(window) = &self.window {
+                    if window.fullscreen().is_none() {
+                        let min_scale = window.scale_factor().ceil().max(1.0) as u32;
+                        if let Some((width, height)) =
+                            render::proportional_window_size(size.width, size.height, min_scale)
+                        {
+                            let _ = window.request_inner_size(PhysicalSize::new(width, height));
+                        }
+                    }
                     window.request_redraw();
                 }
             }

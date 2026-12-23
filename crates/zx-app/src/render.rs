@@ -46,6 +46,33 @@ impl std::fmt::Display for ScaleError {
 
 impl std::error::Error for ScaleError {}
 
+/// Возвращает ближайший допустимый размер окна `448×312 × k`, если текущий
+/// размер не является точным целым увеличением кадра.
+///
+/// Нужен для удержания пропорций окна в оконном режиме: при перетаскивании
+/// границ окно подтягивается к ближайшему целому масштабу, поэтому бордюр
+/// всегда заполняет окно без чёрных полей. `None` означает, что размер уже
+/// корректен (либо равен нулю и трогать его не нужно).
+pub fn proportional_window_size(width: u32, height: u32, min_scale: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let fw = FRAME_WIDTH as u64;
+    let fh = FRAME_HEIGHT as u64;
+    let den = 2 * fw * fh;
+    let num = u64::from(width) * fh + u64::from(height) * fw;
+    let scale = u32::try_from((num + den / 2) / den)
+        .unwrap_or(u32::MAX)
+        .max(min_scale.max(1));
+    let target_w = (FRAME_WIDTH as u64 * u64::from(scale)).min(u64::from(u32::MAX)) as u32;
+    let target_h = (FRAME_HEIGHT as u64 * u64::from(scale)).min(u64::from(u32::MAX)) as u32;
+    if (u64::from(width), u64::from(height)) == (u64::from(target_w), u64::from(target_h)) {
+        None
+    } else {
+        Some((target_w, target_h))
+    }
+}
+
 /// Рисует кадр 448×312 из `src` в буфер `dst` размера `width`×`height`
 /// целочисленным nearest-neighbor масштабом с центрированием и чёрным фоном.
 pub fn scale_frame(
@@ -335,5 +362,30 @@ mod tests {
             Ok(())
         );
         assert!(out.iter().all(|&pixel| pixel == 0xD7D7D7));
+    }
+
+    #[test]
+    fn proportional_window_size_accepts_and_snaps() {
+        // Точные целые масштабы кадра 448×312.
+        assert_eq!(proportional_window_size(448, 312, 1), None);
+        assert_eq!(proportional_window_size(896, 624, 1), None);
+        assert_eq!(proportional_window_size(1344, 936, 2), None);
+        assert_eq!(proportional_window_size(1792, 1248, 2), None);
+
+        // Непропорциональные/нецелые размеры подтягиваются к ближайшему масштабу.
+        assert_eq!(proportional_window_size(901, 712, 1), Some((896, 624)));
+        assert_eq!(proportional_window_size(1802, 1424, 2), Some((1792, 1248)));
+        assert_eq!(proportional_window_size(1000, 700, 1), Some((896, 624)));
+        assert_eq!(proportional_window_size(1366, 768, 1), Some((1344, 936)));
+        assert_eq!(proportional_window_size(448, 936, 1), Some((896, 624)));
+
+        // Минимальный масштаб не даёт уйти ниже допустимого размера окна.
+        assert_eq!(proportional_window_size(448, 312, 2), Some((896, 624)));
+        assert_eq!(proportional_window_size(1, 1, 1), Some((448, 312)));
+
+        // Нулевой размер (свёрнутое окно) не трогаем.
+        assert_eq!(proportional_window_size(0, 312, 1), None);
+        assert_eq!(proportional_window_size(448, 0, 1), None);
+        assert_eq!(proportional_window_size(0, 0, 1), None);
     }
 }
