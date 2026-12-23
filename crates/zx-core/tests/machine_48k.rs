@@ -70,7 +70,8 @@ fn keyboard_and_border_out_programs() {
     m.step_instruction();
     m.step_instruction();
     assert_eq!(m.cpu().a, 0xBD);
-    // LD A,2; OUT (0xFE),A; JR $ -> бордюр красный с защёлки 16 (x=32), левый край (x=0) чёрный
+    // LD A,2; OUT (0xFE),A; JR $ -> бордюр красный с защёлки rel16 (x=120);
+    // пиксели rel0..15 (x=88..119) ещё чёрные; rel180..223 (x=0..87) уже красные.
     let mut m = Machine::new(&[0u8; 0x4000], Config::default()).unwrap();
     let prog = [0x3E, 0x02, 0xD3, 0xFE, 0x18, 0xFE];
     for (i, b) in prog.iter().enumerate() {
@@ -79,8 +80,9 @@ fn keyboard_and_border_out_programs() {
     m.cpu_mut().pc = 0x8000;
     m.run_frame();
     let fb = m.framebuffer();
-    assert_eq!(fb[0], 0x000000); // line 0, x=0 (тик 0)
-    assert_eq!(fb[30], 0x000000); // x=30, тик 15
-    assert_eq!(fb[32], 0xD70000); // x=32, тик 16 — новая защёлка
+    assert_eq!(fb[0], 0xD70000); // line 0, rel180 -> x=0 — уже после записи
+    assert_eq!(fb[88], 0x000000); // rel0 -> x=88
+    assert_eq!(fb[118], 0x000000); // rel15 -> x=118
+    assert_eq!(fb[120], 0xD70000); // rel16 -> x=120 — новая защёлка
     assert_eq!(fb[300 * 448 + 200], 0xD70000); // нижний бордюр
 }

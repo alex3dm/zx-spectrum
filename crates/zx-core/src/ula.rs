@@ -18,8 +18,16 @@ pub const DISPLAY_LINES: u64 = 192;
 pub const FIRST_CONTENTION_TSTATE: u64 = 14_335;
 /// Длительность активного сигнала INT в тактах.
 pub const INT_LENGTH: u64 = 32;
+/// Сдвиг строки при выводе в кадр 448×312: экран 256 px центрируется,
+/// по 96 px бордюра слева и справа.
+pub const HORIZONTAL_OFFSET_TSTATES: u64 = 44;
 /// Задержка контеншена по позиции внутри 8-тактового цикла окна.
 pub const CONTENTION_PATTERN: [u32; 8] = [6, 5, 4, 3, 2, 1, 0, 0];
+
+/// Горизонтальная позиция (в пикселях кадра) для такта строки `rel`.
+pub fn display_x(rel: u64) -> usize {
+    2 * ((rel + HORIZONTAL_OFFSET_TSTATES) % TSTATES_PER_LINE) as usize
+}
 
 /// Позиция такта `t` внутри кадра.
 pub fn frame_tstate(t: u64) -> u64 {
@@ -182,8 +190,8 @@ impl Ula {
                     _ => {}
                 }
             }
+            let x = display_x(self.rel);
             if on_display_line && (4..132).contains(&self.rel) {
-                let x = 2 * self.rel as usize;
                 let c = (self.rel - 4) / 4;
                 let slot = (c & 1) as usize;
                 let phase = ((self.rel - 4) % 4) as u8;
@@ -203,7 +211,7 @@ impl Ula {
                 );
             } else {
                 let color = PALETTE[self.border_latched as usize];
-                let base = self.line as usize * SCREEN_WIDTH + 2 * self.rel as usize;
+                let base = self.line as usize * SCREEN_WIDTH + x;
                 self.frame_current[base] = color;
                 self.frame_current[base + 1] = color;
             }
@@ -300,24 +308,24 @@ mod tests {
         ula.port_write(5, 0x02, &mem, &mut audio);
         ula.advance_to(12, &mem, &mut audio);
         let row = &ula.current_frame()[0..448];
-        assert!(row[0..16].iter().all(|&p| p == 0x000000)); // тики 0..7 — старый цвет
-        assert!(row[16..24].iter().all(|&p| p == 0xD70000)); // тики 8..11 — красный
+        assert!(row[88..104].iter().all(|&p| p == 0x000000)); // тики 0..7 — старый цвет (x 88..103)
+        assert!(row[104..112].iter().all(|&p| p == 0xD70000)); // тики 8..11 — красный (x 104..111)
         // запись ровно в границу 4 T: действует с этого же такта
         let mut ula = Ula::new();
         let mut audio = Audio::new(44_100);
         ula.port_write(8, 0x04, &mem, &mut audio);
         ula.advance_to(12, &mem, &mut audio);
         let row = &ula.current_frame()[0..448];
-        assert!(row[0..16].iter().all(|&p| p == 0));
-        assert!(row[16..24].iter().all(|&p| p == 0x00D700));
+        assert!(row[88..104].iter().all(|&p| p == 0));
+        assert!(row[104..112].iter().all(|&p| p == 0x00D700));
         assert_eq!(ula.border_color(), 4);
         // запись в такт 4 (граница): порт-запись сначала продвигает ULA до t -> тик 4 ещё не нарисован
         let mut ula = Ula::new();
         let mut audio = Audio::new(44_100);
         ula.port_write(4, 0x01, &mem, &mut audio);
         ula.advance_to(8, &mem, &mut audio);
-        assert!(ula.current_frame()[0..8].iter().all(|&p| p == 0)); // тики 0..3 — чёрные
-        assert!(ula.current_frame()[8..16].iter().all(|&p| p == 0x0000D7)); // тики 4..7 — синие
+        assert!(ula.current_frame()[88..96].iter().all(|&p| p == 0)); // тики 0..3 — чёрные (x 88..95)
+        assert!(ula.current_frame()[96..104].iter().all(|&p| p == 0x0000D7)); // тики 4..7 — синие (x 96..103)
     }
 
     #[test]
@@ -353,19 +361,19 @@ mod tests {
         let mem = Memory::new(&[0u8; ROM_SIZE]);
         let mut audio = Audio::new(44_100);
         let mut ula = Ula::new();
-        ula.port_write(20, 0x02, &mem, &mut audio); // advance_to(20), затем защёлка на 20 -> x=40 красный
+        ula.port_write(20, 0x02, &mem, &mut audio); // advance_to(20), затем защёлка на 20 -> красный с тика 20
         ula.advance_to(69_888, &mem, &mut audio);
         assert_eq!((ula.time(), ula.completed_frames()), (69_888, 1));
         let fb = ula.framebuffer();
-        assert_eq!(fb[0], 0x000000); // пиксель (line 0, x 0) — ещё чёрный
-        assert_eq!(fb[448 + 40], 0xD70000); // line 1, x=40 (тик 20+) — красный
+        assert_eq!(fb[88], 0x000000); // пиксель (line 0, rel 0 -> x 88) — ещё чёрный
+        assert_eq!(fb[448 + 168], 0xD70000); // line 1, x=168 (тик 20+) — красный
         assert_eq!(fb[311 * 448 + 447], 0xD70000); // последний пиксель кадра
         let mut out = Vec::new();
         audio.take(&mut out);
         assert_eq!(out.len(), 880); // start(880)=69841 <= 69888 < start(881)=69920
         ula.advance_to(2 * 69_888, &mem, &mut audio);
         assert_eq!(ula.completed_frames(), 2);
-        assert_eq!(ula.framebuffer()[448 + 2], 0xD70000); // во втором кадре бордюр уже красный с тика 0
+        assert_eq!(ula.framebuffer()[448 + 88], 0xD70000); // во втором кадре бордюр уже красный с тика 0
     }
 
     #[test]
@@ -415,38 +423,58 @@ mod tests {
         let mut ula = Ula::new();
         ula.advance_to(14_340, &mem, &mut audio); // тики < 14340: пиксели экрана ещё не рисовались
         assert!(
-            ula.current_frame()[64 * 448 + 8..64 * 448 + 16]
+            ula.current_frame()[64 * 448 + 96..64 * 448 + 104]
                 .iter()
                 .all(|&p| p == 0)
         );
         ula.advance_to(14_341, &mem, &mut audio); // тик 14340 = rel 4: первые 2 пикселя ячейки 0
         assert_eq!(
-            &ula.current_frame()[64 * 448 + 8..64 * 448 + 10],
+            &ula.current_frame()[64 * 448 + 96..64 * 448 + 98],
             &[0xD7D7D7, 0x000000]
         );
         ula.advance_to(14_344, &mem, &mut audio); // ячейка 0 дорисована (тики 14340..14343, rel 4..7)
         assert_eq!(
-            &ula.current_frame()[64 * 448 + 8..64 * 448 + 16],
+            &ula.current_frame()[64 * 448 + 96..64 * 448 + 104],
             &[
                 0xD7D7D7, 0x000000, 0xD7D7D7, 0x000000, 0xD7D7D7, 0x000000, 0xD7D7D7, 0x000000
             ]
         );
         assert!(
-            ula.current_frame()[64 * 448 + 16..64 * 448 + 24]
+            ula.current_frame()[64 * 448 + 104..64 * 448 + 112]
                 .iter()
                 .all(|&p| p == 0)
         ); // ячейка 1 ещё не выведена
         ula.advance_to(14_348, &mem, &mut audio); // тик 14344 = rel 8: ячейка 1 (0xCC)
         assert_eq!(
-            &ula.current_frame()[64 * 448 + 16..64 * 448 + 24],
+            &ula.current_frame()[64 * 448 + 104..64 * 448 + 112],
             &[
                 0xD7D7D7, 0xD7D7D7, 0x000000, 0x000000, 0xD7D7D7, 0xD7D7D7, 0x000000, 0x000000
             ]
         );
-        // бордюр слева/справа от экрана: rel 0..3 -> x 0..7, rel 132 -> x 264
-        assert_eq!(ula.current_frame()[64 * 448], 0x000000);
+        // бордюр слева/справа от экрана: rel 0..3 -> x 88..95, rel 132 -> x 352
+        assert_eq!(ula.current_frame()[64 * 448 + 88], 0x000000);
         ula.advance_to(14_469, &mem, &mut audio); // тик rel 132 (14468) — правый бордюр
-        assert_eq!(ula.current_frame()[64 * 448 + 264], 0x000000);
+        assert_eq!(ula.current_frame()[64 * 448 + 352], 0x000000);
+    }
+
+    #[test]
+    fn screen_is_horizontally_centered_with_equal_borders() {
+        let mem = Memory::new(&[0u8; ROM_SIZE]);
+        let mut audio = Audio::new(44_100);
+        let mut ula = Ula::new();
+        ula.port_write(0, 0x02, &mem, &mut audio); // красный бордюр
+        ula.advance_to(64 * 224 + 224, &mem, &mut audio); // вся первая строка экрана
+        let row = &ula.current_frame()[64 * 448..65 * 448];
+
+        assert_eq!(display_x(0), 88);
+        assert_eq!(display_x(4), 96);
+        assert_eq!(display_x(131), 350);
+        assert_eq!(display_x(132), 352);
+
+        // Экран 256 px по центру кадра 448 px: по 96 px бордюра с каждой стороны.
+        assert!(row[..96].iter().all(|&p| p == 0xD70000));
+        assert!(row[96..352].iter().all(|&p| p == 0x000000));
+        assert!(row[352..].iter().all(|&p| p == 0xD70000));
     }
 
     #[test]
@@ -457,7 +485,7 @@ mod tests {
         let mut audio = Audio::new(44_100);
         let mut ula = Ula::new();
         ula.advance_to(14_348, &mem, &mut audio); // кадр 0, ячейка 0
-        let cell0 = |ula: &Ula| ula.current_frame()[64 * 448 + 8..64 * 448 + 16].to_vec();
+        let cell0 = |ula: &Ula| ula.current_frame()[64 * 448 + 96..64 * 448 + 104].to_vec();
         assert_eq!(&cell0(&ula)[0..2], &[0xFF0000, 0xFF0000]); // bright ink red
         assert_eq!(&cell0(&ula)[4..6], &[0x0000FF, 0x0000FF]); // bright paper blue
         // flash: attr 0x82 (flash, ink red 2, paper black 0), bitmap 0xFF -> кадр 0 ink red
@@ -467,13 +495,13 @@ mod tests {
         let mut ula = Ula::new();
         let mut audio = Audio::new(44_100);
         ula.advance_to(14_348, &mem, &mut audio);
-        assert_eq!(ula.current_frame()[64 * 448 + 8], 0xD70000);
+        assert_eq!(ula.current_frame()[64 * 448 + 96], 0xD70000);
         // кадр 16 (flash_on): ink/paper меняются -> пиксель-«1» становится paper (чёрный)
         ula.advance_to(16 * 69_888 + 14_348, &mem, &mut audio);
-        assert_eq!(ula.current_frame()[64 * 448 + 8], 0x000000);
+        assert_eq!(ula.current_frame()[64 * 448 + 96], 0x000000);
         // кадр 32: снова нормально
         ula.advance_to(32 * 69_888 + 14_348, &mem, &mut audio);
-        assert_eq!(ula.current_frame()[64 * 448 + 8], 0xD70000);
+        assert_eq!(ula.current_frame()[64 * 448 + 96], 0xD70000);
     }
 
     #[test]
@@ -494,7 +522,7 @@ mod tests {
         mem.write(0x4002, 0xFF);
         ula.advance_to(14_348, &mem, &mut audio);
         assert!(
-            ula.current_frame()[64 * 448 + 16..64 * 448 + 24]
+            ula.current_frame()[64 * 448 + 104..64 * 448 + 112]
                 .iter()
                 .all(|&p| p == 0x000000)
         );
@@ -504,12 +532,12 @@ mod tests {
         mem.write(0x4003, 0xFF); // все пиксели — ink
         ula.advance_to(14_356, &mem, &mut audio); // ячейка 2 выведена в тиках 14348..14351 (x 24..31)
         assert!(
-            ula.current_frame()[64 * 448 + 24..64 * 448 + 32]
+            ula.current_frame()[64 * 448 + 112..64 * 448 + 120]
                 .iter()
                 .all(|&p| p == 0xD7D7D7)
         );
         assert!(
-            ula.current_frame()[64 * 448 + 32..64 * 448 + 40]
+            ula.current_frame()[64 * 448 + 120..64 * 448 + 128]
                 .iter()
                 .all(|&p| p == 0xFFFFFF)
         );

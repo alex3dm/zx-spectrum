@@ -581,7 +581,7 @@ mod tests {
         }
         m.ula_advance_for_tests(14_348);
         assert!(
-            m.ula.current_frame()[64 * 448 + 8..64 * 448 + 16]
+            m.ula.current_frame()[64 * 448 + 96..64 * 448 + 104]
                 .iter()
                 .all(|&p| p == 0xD7D7D7)
         );
@@ -595,7 +595,7 @@ mod tests {
         }
         m.ula_advance_for_tests(14_348);
         assert!(
-            m.ula.current_frame()[64 * 448 + 8..64 * 448 + 16]
+            m.ula.current_frame()[64 * 448 + 96..64 * 448 + 104]
                 .iter()
                 .all(|&p| p == 0)
         );
@@ -681,8 +681,8 @@ mod tests {
             assert_eq!(bus.io_write(14_335, 0x00FE, 0x02), 5);
         }
         m.ula_advance_for_tests(14_348);
-        // защёлка бордюра на 14336 (rel 0) -> пиксель (line 64, rel 0, x=0) красный
-        assert_eq!(m.ula.current_frame()[64 * 448], 0xD70000);
+        // защёлка бордюра на 14336 (rel 0) -> пиксель (line 64, rel 0, x=88) красный
+        assert_eq!(m.ula.current_frame()[64 * 448 + 88], 0xD70000);
         // 0x40FE: early delay(14335)=6 -> write_t=14342; поздний delay(14342)=0 -> wait 6
         let mut m = Machine::new(&rom, Config::default()).unwrap();
         {

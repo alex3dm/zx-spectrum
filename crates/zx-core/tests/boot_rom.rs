@@ -32,7 +32,7 @@ fn boots_real_48k_rom_to_basic() {
     // Ltd) на белом фоне (все атрибуты 0x38), поэтому иных цветов в экране нет.
     let black_in_screen: usize = (64..256)
         .map(|line| {
-            let row = &fb[line * 448 + 8..line * 448 + 264];
+            let row = &fb[line * 448 + 96..line * 448 + 352];
             row.iter().filter(|&&p| p == 0x000000).count()
         })
         .sum();
