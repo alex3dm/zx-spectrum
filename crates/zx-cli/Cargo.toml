@@ -3,6 +3,11 @@ name = "zx-cli"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "Headless CLI for the zx-core ZX Spectrum 48K emulator with PPM screenshots and keyboard scripts"
+license = "MIT"
+repository = "https://github.com/alex3dm/zx-spectrum"
+keywords = ["zx-spectrum", "emulator", "z80", "headless", "screenshot"]
+categories = ["emulators", "command-line-utilities"]
 
 [dependencies]
 zx-core = { path = "../zx-core" }

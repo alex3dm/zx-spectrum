@@ -1,5 +1,8 @@
 # ZX Spectrum 48K Emulator in Rust
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
+
 **English** | [Русский](#russian)
 
 ## Overview
@@ -215,6 +218,9 @@ Results of the acceptance runs (timing tests Minfo, ZX Spectrum Timing Tests 48K
 <a id="russian"></a>
 
 # ZX Spectrum 48K — эмулятор на Rust
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 
 [English](#zx-spectrum-48k-emulator-in-rust) | **Русский**
 

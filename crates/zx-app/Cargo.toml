@@ -3,6 +3,11 @@ name = "zx-app"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "Native desktop frontend for the zx-core ZX Spectrum 48K emulator"
+license = "MIT"
+repository = "https://github.com/alex3dm/zx-spectrum"
+keywords = ["zx-spectrum", "emulator", "z80", "winit", "audio"]
+categories = ["emulators"]
 
 [[bin]]
 name = "zx-spectrum"

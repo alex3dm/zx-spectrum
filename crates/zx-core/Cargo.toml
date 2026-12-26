@@ -3,5 +3,10 @@ name = "zx-core"
 version = "0.1.0"
 edition = "2024"
 publish = false
+description = "Cycle-accurate ZX Spectrum 48K emulator core: Z80 CPU, ULA, tape and snapshots"
+license = "MIT"
+repository = "https://github.com/alex3dm/zx-spectrum"
+keywords = ["zx-spectrum", "emulator", "z80", "spectrum", "retro-computing"]
+categories = ["emulators"]
 
 [dependencies]
